@@ -14,6 +14,7 @@ class RunState:
         self.backend = backend
         self.baseline: Optional[Dict[str, Any]] = None
         self.best: Optional[Dict[str, Any]] = None
+        self.constraints: Optional[Dict[str, Any]] = None
         self.stop_reason = ""
         self.has_mock = False
         self.records: List[Dict[str, Any]] = []
@@ -34,6 +35,7 @@ class RunState:
             "top": self.top,
             "design_id": self.design_id,
             "backend": self.backend,
+            "constraints": self.constraints,
             "stop_reason": self.stop_reason,
             "has_mock": self.has_mock,
             "baseline": self.baseline,
@@ -60,6 +62,13 @@ class RunState:
             f"- 候选生成后端：`{self.backend}`",
             f"- 停止原因：`{self.stop_reason}`",
         ]
+        if self.constraints:
+            limit = self.constraints.get("delay_limit")
+            unit = self.constraints.get("delay_unit")
+            if limit is None:
+                lines.append("- 延时约束：无")
+            else:
+                lines.append(f"- 延时约束：≤ {limit} {unit}")
         if self.has_mock:
             lines.append("- ⚠️ 本次运行包含 mock 数据，**不能作为真实验证/评估结果**。")
         lines.append("")

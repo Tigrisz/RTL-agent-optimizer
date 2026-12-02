@@ -1,11 +1,14 @@
 """A 的主控循环：调 D 生成候选 → B 验证 → C 评估 → 记录 → 选最优 → 停止。
 
-接口对齐 D 模块调用.md：
-    optimize(current_rtl, feedback, context, history_path, backend)
+接口（与 B/C/D 的实际实现对齐）：
+    D: optimize(current_rtl, feedback, context, history_path, backend)
+    B: verify(golden_rtl, candidate_rtl, config=None)
+    C: evaluate(rtl_path, constraints)
 B/C 未接入时，对应步骤留空并如实记录，不伪造结果。
 """
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import time
@@ -16,11 +19,29 @@ from .modules import (fallback_optimize, load_evaluator, load_optimizer,
 from .state import RunState
 
 
+def _accepts_config(fn: Callable[..., Any]) -> bool:
+    """判断 verify() 是否支持第三个 config 参数。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = list(sig.parameters.values())
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True
+    if "config" in sig.parameters:
+        return True
+    positional = [p for p in params
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return len(positional) >= 3
+
+
 class Controller:
     def __init__(self, workdir: str, case: str, top: str, design_id: str,
                  backend: str = "mock", max_iters: int = 3, patience: int = 2,
                  target_area: Optional[float] = None,
                  time_budget_s: float = 600.0,
+                 verify_config: Optional[Dict[str, Any]] = None,
                  log: Callable[[str], None] = print) -> None:
         self.workdir = workdir
         self.case = case
@@ -31,6 +52,7 @@ class Controller:
         self.patience = patience
         self.target_area = target_area
         self.time_budget_s = time_budget_s
+        self.verify_config = dict(verify_config or {})
         self.log = log
 
         self.optimizer, self.opt_note = load_optimizer()
@@ -38,6 +60,8 @@ class Controller:
             self.optimizer = fallback_optimize
         self.verifier, self.ver_note = load_verifier()
         self.evaluator, self.eval_note = load_evaluator()
+        self._verifier_takes_config = (
+            _accepts_config(self.verifier) if self.verifier is not None else False)
 
     # ------------------------------------------------------------------
     def describe_modules(self) -> str:
@@ -51,25 +75,37 @@ class Controller:
         lines.append("C 综合评估：" + ("已接入 src.evaluation.evaluate"
                                        if self.eval_note == "" else
                                        f"未接入，本轮跳过评估（{self.eval_note}）"))
+        if self.verifier is not None:
+            lines.append("B 调用方式：" + ("三段式 verify(golden, candidate, config)"
+                                           if self._verifier_takes_config else
+                                           "两段式 verify(golden, candidate)"))
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
     def run(self, baseline_path: str, parameters: Optional[Dict] = None,
             constraints: Optional[Dict] = None) -> RunState:
         parameters = parameters or {}
-        constraints = constraints or {"delay_limit": None, "delay_unit": None}
+        constraints = dict(constraints or {"delay_limit": None,
+                                           "delay_unit": None})
+        has_timing_limit = constraints.get("delay_limit") is not None
+        delay_unit = constraints.get("delay_unit")
         started = time.time()
 
         os.makedirs(self.workdir, exist_ok=True)
         history_path = os.path.join(self.workdir, "history.jsonl")
 
         state = RunState(self.case, self.top, self.design_id, self.backend)
+        state.constraints = dict(constraints)
         context = {
             "design_id": self.design_id,
             "top": self.top,
             "parameters": parameters,
             "constraints": constraints,
         }
+
+        verify_cfg = dict(self.verify_config)
+        if not verify_cfg.get("top"):
+            verify_cfg["top"] = self.top
 
         # ---- 基线评估（C 未接入就留空）----
         baseline_eval = None
@@ -78,13 +114,28 @@ class Controller:
                 baseline_eval = self.evaluator(baseline_path, constraints)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"[基线] 评估失败：{exc}")
+                baseline_eval = {"status": "error", "area": None, "delay": None,
+                                 "timing_met": None, "error_type":
+                                 "evaluator_exception", "error_log": str(exc)}
+
+        # 基线先复制成 best.v：即使一轮都没接受，产物目录里也有可用的最优文件
+        best_path = os.path.join(self.workdir, "best.v")
+        try:
+            shutil.copyfile(baseline_path, best_path)
+        except OSError:
+            best_path = baseline_path
+
         state.baseline = {
             "rtl": baseline_path,
             "evaluate": baseline_eval,
         }
-        state.best = {"rtl": baseline_path, "source": "baseline",
+        state.best = {"rtl": best_path, "source": "baseline",
                       "evaluate": baseline_eval, "iteration": 0}
         self.log(f"[基线] {baseline_path}")
+        if baseline_eval:
+            self.log(f"       面积={baseline_eval.get('area')} "
+                     f"延时={baseline_eval.get('delay')} "
+                     f"timing_met={baseline_eval.get('timing_met')}")
 
         feedback: Optional[Dict] = None
         tried = []
@@ -126,8 +177,12 @@ class Controller:
                 "elapsed_s": round(time.time() - t0, 2),
                 "verify_status": None,
                 "equivalent": None,
+                "verify_method": None,
+                "proof_level": None,
+                "eval_status": None,
                 "area": None,
                 "delay": None,
+                "delay_unit": delay_unit,
                 "timing_met": None,
                 "decision": "",
                 "reason": "",
@@ -164,13 +219,19 @@ class Controller:
             ver = None
             if self.verifier is not None:
                 try:
-                    ver = self.verifier(baseline_path, res["candidate_path"])
+                    if self._verifier_takes_config:
+                        ver = self.verifier(baseline_path, res["candidate_path"],
+                                            verify_cfg)
+                    else:
+                        ver = self.verifier(baseline_path, res["candidate_path"])
                 except Exception as exc:  # noqa: BLE001
                     ver = {"status": "error", "equivalent": None,
                            "error_type": "verifier_exception", "error_log": str(exc)}
             if ver is not None:
                 rec["verify_status"] = ver.get("status")
                 rec["equivalent"] = ver.get("equivalent")
+                rec["verify_method"] = ver.get("verification_method")
+                rec["proof_level"] = ver.get("proof_level")
 
             # ---- C 评估（只有验证通过才做，遵循“先验证后评估”）----
             ev = None
@@ -184,17 +245,18 @@ class Controller:
                           "timing_met": None, "error_type": "evaluator_exception",
                           "error_log": str(exc)}
             if ev is not None:
+                rec["eval_status"] = ev.get("status")
                 rec["area"] = ev.get("area")
                 rec["delay"] = ev.get("delay")
                 rec["timing_met"] = ev.get("timing_met")
 
             # ---- 决策 ----
-            decision, reason = self._decide(ver, ev, best_area, verified_ok)
+            decision, reason = self._decide(ver, ev, best_area, verified_ok,
+                                            has_timing_limit)
             rec["decision"], rec["reason"] = decision, reason
 
             if decision == "accepted":
                 best_area = rec["area"]
-                best_path = os.path.join(self.workdir, "best.v")
                 shutil.copyfile(res["candidate_path"], best_path)
                 state.best = {"rtl": best_path, "source": res.get("run_id"),
                               "evaluate": ev, "iteration": i}
@@ -222,22 +284,29 @@ class Controller:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _decide(ver, ev, best_area, verified_ok):
+    def _decide(ver, ev, best_area, verified_ok, has_timing_limit=False):
         if ver is None:
             return "unverified", "B 未接入，本轮不参与最优评选"
         if ver.get("status") in ("error", "timeout"):
             return "verify_error", f"验证工具{ver.get('status')}，不算不等价"
         if not verified_ok:
-            return "rejected_verify", f"{ver.get('error_type')}: {(ver.get('error_log') or '')[:60]}"
+            return "rejected_verify", (f"{ver.get('error_type')}: "
+                                       f"{(ver.get('error_log') or '')[:60]}")
         if ev is None:
             return "verified_no_eval", "C 未接入，无法判断面积/延时"
         if ev.get("status") != "success":
             return "eval_error", f"评估{ev.get('status')}：{ev.get('error_log')}"
-        if ev.get("timing_met") is not True:
-            return "rejected_timing", f"延时 {ev.get('delay')} 不满足约束"
-        if best_area is not None and (ev.get("area") or 0) >= best_area:
-            return "rejected_metric", f"面积 {ev.get('area')} 未优于当前最优 {best_area}"
-        return "accepted", f"面积 {ev.get('area')} 下降且延时达标"
+        timing_met = ev.get("timing_met")
+        if timing_met is False:
+            return "rejected_timing", f"延时 {ev.get('delay')} 超过设定上限"
+        if has_timing_limit and timing_met is not True:
+            return "rejected_timing", "有延时约束，但 C 没能给出达标结论"
+        area = ev.get("area")
+        if area is None:
+            return "eval_error", "C 返回成功但没有面积数据"
+        if best_area is not None and area >= best_area:
+            return "rejected_metric", f"面积 {area} 未优于当前最优 {best_area}"
+        return "accepted", f"面积 {area} 下降且延时达标"
 
     # ------------------------------------------------------------------
     @staticmethod
