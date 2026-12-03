@@ -5,12 +5,33 @@ import re
 import time
 import logging
 from pathlib import Path
-from dotenv import load_dotenv
 
-# --- 环境配置加载 ---
+
+def _apply_env_file(path: Path, override: bool) -> None:
+    """不依赖第三方库，直接解析 KEY=VALUE 配置。"""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not key:
+            continue
+        value = value.strip().strip('"').strip("'")
+        if override or key not in os.environ:
+            os.environ[key] = value
+
+
+# --- 环境配置加载（标准库实现，不需要 python-dotenv）---
 _project_root = Path(__file__).resolve().parent.parent.parent
-load_dotenv(_project_root / ".env")
-load_dotenv(_project_root / "tools.env", override=True)
+_apply_env_file(_project_root / ".env", override=False)
+_apply_env_file(_project_root / "tools.env", override=True)
 
 YOSYS_BIN = os.getenv("YOSYS_BIN")
 LIBERTY_FILE = os.getenv("LIB_FILE")
