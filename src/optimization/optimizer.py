@@ -35,6 +35,9 @@ def select_strategy(feedback, plans=None, performance=None):
     verify = feedback.get("verify") or {}
     evaluate = feedback.get("evaluate") or {}
     tried = feedback.get("tried_strategies") or []
+    if feedback.get("repair") and verify.get("status") in ("failed", "error"):
+        # A 把被拒候选作为 current_rtl 传了进来，本轮只修反例指出的问题
+        return "repair_equivalence"
     if verify.get("status") == "failed" and verify.get("equivalent") is False:
         # A 传入的 current_rtl 始终是已验证通过的最优版本，被判不等价的候选
         # 并不会传进来；对正确的代码做“修复”只会越改越错。换一种策略重试。

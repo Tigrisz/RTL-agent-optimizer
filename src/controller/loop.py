@@ -143,6 +143,8 @@ class Controller:
         stop_reason = "max_iters"
         current_rtl = baseline_path
         best_area = (baseline_eval or {}).get("area")
+        # 连续被 B 判不等价的次数；用于限制“定点修复”的轮数
+        consecutive_verify_fail = 0
 
         for i in range(1, self.max_iters + 1):
             if time.time() - started > self.time_budget_s:
@@ -263,20 +265,33 @@ class Controller:
                                             has_timing_limit)
             rec["decision"], rec["reason"] = decision, reason
 
+            repair = False
             if decision == "accepted":
                 best_area = rec["area"]
                 shutil.copyfile(res["candidate_path"], best_path)
                 state.best = {"rtl": best_path, "source": res.get("run_id"),
                               "evaluate": ev, "iteration": i}
                 current_rtl = res["candidate_path"]
+                consecutive_verify_fail = 0
                 no_improve = 0
+            elif decision == "rejected_verify" and consecutive_verify_fail < 2:
+                # 定点修复：把被拒的候选当作下一轮输入，只针对反例修补。
+                # 修两轮还不行就放弃，回到已验证的最优版本换策略。
+                consecutive_verify_fail += 1
+                current_rtl = res["candidate_path"]
+                repair = True
+                rec["repair_round"] = consecutive_verify_fail
+                no_improve += 1
             else:
+                # 其它失败（超时、语法错、指标不达标）直接回到最优版本
+                current_rtl = best_path
+                consecutive_verify_fail = 0
                 no_improve += 1
 
             tried.append(res.get("strategy"))
             state.add(rec)
             self.log(f"    {decision}：{reason}")
-            feedback = self._feedback(res, ver, ev, state, tried)
+            feedback = self._feedback(res, ver, ev, state, tried, repair=repair)
 
             if self.target_area is not None and best_area is not None \
                     and best_area <= self.target_area:
@@ -333,10 +348,11 @@ class Controller:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _feedback(res, ver, ev, state, tried):
+    def _feedback(res, ver, ev, state, tried, repair=False):
         missing = [name for name, value in (("verify", ver), ("evaluate", ev))
                    if value is None]
         return {
+            "repair": repair,
             # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
             # 之前把“C 未运行”也算成 mock，会让模型误以为真实反例是演示数据。
             "is_mock": bool(res.get("is_mock")),
