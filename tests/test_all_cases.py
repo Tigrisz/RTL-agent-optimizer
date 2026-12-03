@@ -18,8 +18,9 @@ def run_all_cases():
         return
 
     print(f"🔍 共发现 {len(case_dirs)} 个 case，开始批量评估...\n")
-    print(f"{'Case':<10} {'状态':<10} {'面积(µm²)':<15} {'延时(ltp)':<12} {'报告路径'}")
-    print("-" * 80)
+    print(f"{'Case':<8} {'状态':<9} {'面积(µm²)':<12} {'逻辑级数':<10} {'延时(ns)':<10} {'报告路径'}")
+    print("-" * 100)
+
 
     summary = []
     for case_dir in case_dirs:
@@ -30,7 +31,7 @@ def run_all_cases():
 
         # 约束：这里不传 top，让 evaluator 自动从文件内容解析；
         # 也不传 delay_limit，因为各 case 的合理上限不同，先看原始数据
-        constraints = {"delay_limit": None, "delay_unit": None}
+        constraints = {"delay_limit": 0.4, "delay_unit": "ns"}
 
         try:
             result = evaluate(str(rtl_path), constraints)
@@ -40,19 +41,22 @@ def run_all_cases():
 
         status = result.get("status", "unknown")
         area = result.get("area")
+        delay_ltp = result.get("delay_ltp")
         delay = result.get("delay")
         report_path = result.get("report_path", "")
 
-        # 格式化输出
         area_str = f"{area:.2f}" if area is not None else "N/A"
-        delay_str = str(delay) if delay is not None else "N/A"
-        print(f"{case_dir.name:<10} {status:<10} {area_str:<15} {delay_str:<12} {report_path}")
+        ltp_str = str(delay_ltp) if delay_ltp is not None else "N/A"
+        delay_str = f"{delay:.4f}" if delay is not None else "N/A"
+
+        print(f"{case_dir.name:<8} {status:<9} {area_str:<12} {ltp_str:<10} {delay_str:<10} {report_path}")
 
         # 记录用于后续汇总
         summary.append({
             "case": case_dir.name,
             "status": status,
             "area": area,
+            "delay_ltp": delay_ltp,
             "delay": delay,
         })
 
@@ -63,11 +67,17 @@ def run_all_cases():
 
     if success_count > 0:
         areas = [s["area"] for s in summary if s["area"] is not None]
-        delays = [s["delay"] for s in summary if s["delay"] is not None]
+        ltps = [s["delay_ltp"] for s in summary if s.get("delay_ltp") is not None]
+        delays = [s["delay"] for s in summary if s.get("delay") is not None]
+
         if areas:
             print(f"   面积范围: {min(areas):.2f} ~ {max(areas):.2f} µm²")
         if delays:
             print(f"   延时范围: {min(delays)} ~ {max(delays)} ltp 级数")
+        if ltps:
+            print(f"   逻辑级数范围: {min(ltps)} ~ {max(ltps)}")
+        if delays:
+            print(f"   延时范围: {min(delays):.4f} ~ {max(delays):.4f} ns")
 
 if __name__ == "__main__":
     run_all_cases()
