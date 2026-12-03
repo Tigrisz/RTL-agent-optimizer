@@ -67,6 +67,18 @@ def performance_summary(feedback, context):
         summary["timing_metric"] = "logic_depth"
         if summary["limit_unit"] in ("ps", "ns", "us"):
             summary["timing_met"] = None
+    cell_area = current.get("cell_area")
+    if not cell_area:
+        # 第一轮还没有候选评估结果，用基线的面积分解
+        cell_area = baseline.get("cell_area")
+    if isinstance(cell_area, dict) and cell_area:
+        total = sum(v for v in cell_area.values() if isinstance(v, (int, float)))
+        top = sorted(((k, v) for k, v in cell_area.items()
+                      if isinstance(v, (int, float))), key=lambda kv: kv[1], reverse=True)[:8]
+        summary["area_top"] = [
+            {"cell": cell, "area": round(value, 3),
+             "pct": round(100.0 * value / total, 1) if total else None}
+            for cell, value in top]
     sta = current.get("sta")
     if isinstance(sta, dict) and sta.get("status") in (None, "success") and "slack" in after:
         summary["critical_path"] = {key: sta[key] for key in ("startpoint", "endpoint")

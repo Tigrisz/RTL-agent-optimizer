@@ -4,6 +4,7 @@ import os
 import re
 import time
 import logging
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -42,6 +43,31 @@ if not LIBERTY_FILE or not Path(LIBERTY_FILE).exists():
     raise RuntimeError(f"Liberty 文件路径未正确配置 (tools.env -> LIBERTY_FILE): {LIBERTY_FILE}")
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=4)
+def _load_cell_areas(lib_path):
+    """从 liberty 文件里解析每个标准单元的面积，结果缓存。"""
+    text = Path(lib_path).read_text(encoding="utf-8", errors="replace")
+    areas = {}
+    for match in re.finditer(r"\bcell\s*\(\s*([A-Za-z0-9_]+)\s*\)\s*\{", text):
+        name = match.group(1)
+        start = match.end() - 1
+        depth = 0
+        index = start
+        while index < len(text):
+            if text[index] == "{":
+                depth += 1
+            elif text[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            index += 1
+        body = text[start:index]
+        area_match = re.search(r"\barea\s*:\s*([0-9.eE+-]+)\s*;", body)
+        if area_match:
+            areas[name] = float(area_match.group(1))
+    return areas
 
 def evaluate(rtl_path: str, constraints: dict) -> dict:
     """
@@ -118,6 +144,25 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
             if ltp_match:
                 delay = int(ltp_match.group(1))
 
+            cell_count = None
+            cell_area = {}
+            # Yosys 会打印多个 "Number of cells"：synth 之后是内部门（$_AND_ 等），
+            # 真正映射到标准单元的是 "Chip area" 前面那一块，取最后一个。
+            chip_pos = output.rfind("Chip area for module")
+            search_space = output[:chip_pos] if chip_pos > 0 else output
+            blocks = list(re.finditer(
+                r"Number of cells:\s*(\d+)\n((?:\s+[A-Za-z0-9_$]+\s+\d+\s*\n)+)",
+                search_space))
+            if blocks:
+                last = blocks[-1]
+                cell_count = int(last.group(1))
+                counts = {cell: int(count) for cell, count in
+                          re.findall(r"(?m)^\s+([A-Za-z0-9_$]+)\s+(\d+)\s*$", last.group(2))}
+                unit_areas = _load_cell_areas(LIBERTY_FILE)
+                cell_area = {cell: round(count * unit_areas.get(cell, 0.0), 3)
+                             for cell, count in counts.items()}
+                cell_area = dict(sorted(cell_area.items(), key=lambda kv: kv[1], reverse=True))
+
             timing_met = None
             if delay_limit is not None and delay is not None:
                 timing_met = bool(delay <= delay_limit)
@@ -127,6 +172,8 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
                 "area": area,
                 "delay": delay,
                 "timing_met": timing_met,
+                "cell_count": cell_count,
+                "cell_area": cell_area,
                 "report_path": str(final_report_path),
                 "runtime": round(time.time() - start_time, 2)
             }
