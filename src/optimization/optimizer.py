@@ -178,29 +178,32 @@ def extract_rtl(output):
 
 
 def extract_candidate(output, source, suffix):
-    """Optionally apply one uniquely anchored local edit to this exact parent."""
-    text = output.strip()
-    if text.startswith("```"):
-        block = re.fullmatch(r"\s*`{3}json\s*\n(.*?)\n\s*`{3}\s*", output, re.DOTALL)
-        if block is None:
+    """Apply one or more uniquely anchored edits, or accept a complete RTL block."""
+    blocks = re.findall(r"```json\s*\n(.*?)\n\s*```", output, re.DOTALL)
+    if not blocks:
+        text = output.strip()
+        if text.startswith("{"):
+            # 模型经常直接吐裸 JSON，没有代码块围栏
+            blocks = [text]
+        else:
             return extract_rtl(output)
-        payload = block[1]
-    elif text.startswith("{"):
-        # 模型经常直接吐裸 JSON，没有代码块围栏
-        payload = text
-    else:
-        return extract_rtl(output)
-    try:
-        edit = json.loads(payload)
-    except ValueError:
-        return None
-    if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
-        return None
-    old, new = edit["old"], edit["new"]
-    if not isinstance(old, str) or not old.strip() or not isinstance(new, str) or source.count(old) != 1:
-        return None
+    edits = []
+    for payload in blocks:
+        try:
+            edit = json.loads(payload)
+        except ValueError:
+            return None
+        if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
+            return None
+        edits.append(edit)
+    code = source
+    for edit in edits:
+        old, new = edit["old"], edit["new"]
+        if (not isinstance(old, str) or not old.strip()
+                or not isinstance(new, str) or code.count(old) != 1):
+            return None
+        code = code.replace(old, new, 1)
     language = "systemverilog" if suffix.lower() == ".sv" else "verilog"
-    code = source.replace(old, new, 1)
     return extract_rtl(f"```{language}\n{code}\n```")
 
 
