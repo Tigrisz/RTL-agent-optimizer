@@ -291,7 +291,15 @@ class Controller:
             tried.append(res.get("strategy"))
             state.add(rec)
             self.log(f"    {decision}：{reason}")
-            feedback = self._feedback(res, ver, ev, state, tried, repair=repair)
+            reference_text = ""
+            if repair:
+                try:
+                    with open(best_path, encoding="utf-8") as fh:
+                        reference_text = fh.read()
+                except OSError:
+                    reference_text = ""
+            feedback = self._feedback(res, ver, ev, state, tried, repair=repair,
+                                      reference_rtl=reference_text)
 
             if self.target_area is not None and best_area is not None \
                     and best_area <= self.target_area:
@@ -348,10 +356,10 @@ class Controller:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _feedback(res, ver, ev, state, tried, repair=False):
+    def _feedback(res, ver, ev, state, tried, repair=False, reference_rtl=""):
         missing = [name for name, value in (("verify", ver), ("evaluate", ev))
                    if value is None]
-        return {
+        payload = {
             "repair": repair,
             # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
             # 之前把“C 未运行”也算成 mock，会让模型误以为真实反例是演示数据。
@@ -363,3 +371,6 @@ class Controller:
             "baseline": state.baseline,
             "tried_strategies": [t for t in tried if t],
         }
+        if repair and reference_rtl:
+            payload["reference_rtl"] = reference_rtl
+        return payload

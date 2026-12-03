@@ -94,14 +94,16 @@ def compact_data(value, depth=0):
     return value
 
 
-def build_prompt(rtl, feedback, strategy, context=None, history=None, guidance=None):
+def build_prompt(rtl, feedback, strategy, context=None, history=None, guidance=None,
+                 reference=None):
     template = Path(__file__).with_name("prompts").joinpath("rtl_optimize.md").read_text(encoding="utf-8")
     values = {"RTL_SOURCE": rtl, "FEEDBACK": json.dumps(compact_data(feedback), ensure_ascii=False),
+              "REFERENCE_RTL": reference or "（本轮不是修复轮，无参考版本）",
               "CONTEXT": json.dumps(context or {}, ensure_ascii=False),
               "GUIDANCE": json.dumps(compact_data(guidance or {}), ensure_ascii=False),
               "HISTORY": json.dumps(compact_data(history or []), ensure_ascii=False),
               "STRATEGY": strategy + ": " + STRATEGIES[strategy]}
-    return re.sub(r"\{\{(RTL_SOURCE|FEEDBACK|STRATEGY|CONTEXT|HISTORY|GUIDANCE)\}\}",
+    return re.sub(r"\{\{(RTL_SOURCE|FEEDBACK|STRATEGY|CONTEXT|HISTORY|GUIDANCE|REFERENCE_RTL)\}\}",
                   lambda match: values[match[1]], template)
 
 
@@ -317,7 +319,11 @@ def optimize(current_rtl, feedback=None, *, output_dir="runs/optimization", env_
                     "feedback_is_mock": result["feedback_is_mock"]}
         recent = [{k: h.get(k) for k in ("run_id", "strategy", "status", "candidate_hash", "is_duplicate", "feedback_is_mock")}
                   for h in history[-6:]]
-        prompt = build_prompt(rtl, combined_feedback, result["strategy"], context, recent, guidance)
+        reference = combined_feedback.pop("reference_rtl", "")
+        if not isinstance(reference, str):
+            reference = ""
+        prompt = build_prompt(rtl, combined_feedback, result["strategy"], context,
+                              recent, guidance, reference=reference)
         input_info = {"scope": scope, "context_hash": context_hash, "source_path": str(Path(current_rtl).resolve()),
                       "source_hash": source_hash(rtl), "context": context,
                       "guidance": compact_data(guidance), "feedback": compact_data(combined_feedback)}
