@@ -40,7 +40,8 @@ class OptimizeTests(unittest.TestCase):
         feedback = {'verify': {'status': 'failed', 'equivalent': False}, 'baseline': {'area': 12}}
         with patch('src.optimization.optimizer.call_model', return_value='```verilog\n'+self.source+'```') as call:
             result = self.run_opt(feedback)
-        self.assertEqual(result['strategy'], 'repair_equivalence')
+        # 验证失败时 current_rtl 仍是已验证的版本，修复无从下手，改为换策略重试
+        self.assertEqual(result['strategy'], 'resource_share')
         self.assertFalse(result['is_mock'])
         self.assertIn(self.source, call.call_args.args[0])
         self.assertIn('"area": 12', call.call_args.args[0])
