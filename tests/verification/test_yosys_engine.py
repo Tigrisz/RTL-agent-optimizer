@@ -3,7 +3,11 @@ import unittest
 from src.verification.yosys_engine import (
     build_combinational_miter_script,
     build_equivalence_script,
+    build_pdr_wrapper_verilog,
     build_sequential_bmc_script,
+    build_sequential_tempinduct_script,
+    classify_abc_pdr_result,
+    classify_tempinduct_result,
     classify_yosys_result,
     summarize_yosys_error,
 )
@@ -143,6 +147,56 @@ class YosysEngineTests(unittest.TestCase):
         self.assertIn("counterexample found (step 2):", summary)
         self.assertIn("gold_y=5(0x5)", summary)
         self.assertIn("gate_y=3(0x3)", summary)
+
+    def test_abc_pdr_and_tempinduct_classifications_never_misclassify_induction_fail(self):
+        self.assertEqual(
+            classify_abc_pdr_result(0, "Property proved.  Time = 0.03 sec"),
+            ("success", True, None, None),
+        )
+        self.assertEqual(
+            classify_abc_pdr_result(0, 'Output 0 of miter "m" was asserted in frame 10.  Time = 0.14 sec'),
+            ("failed", False, "not_equivalent", 10),
+        )
+        self.assertEqual(
+            classify_tempinduct_result(0, "Base case for induction length 4 proven.\nInduction step proven: SUCCESS!"),
+            ("success", True, None),
+        )
+        self.assertEqual(
+            classify_tempinduct_result(1, "Base case for induction length 3 failed.\nERROR: Called with -verify"),
+            ("failed", False, "not_equivalent"),
+        )
+        # Induction step hitting maxsteps is a pseudo-CEX -> MUST stay unproven, not not_equivalent!
+        self.assertEqual(
+            classify_tempinduct_result(
+                1,
+                "Base case for induction length 8 proven.\n"
+                "Induction step failed. Maximum number of steps reached.\n"
+                "ERROR: Called with -verify and proof did fail!",
+            ),
+            ("error", None, "unproven"),
+        )
+
+    def test_pdr_wrapper_and_tempinduct_scripts_handle_reset_polarity(self):
+        wrapper = build_pdr_wrapper_verilog(
+            inputs=[("clk", 1), ("rst_n", 1), ("data", 8)],
+            clock="clk",
+            reset="rst_n",
+            reset_active_low=True,
+        )
+        self.assertIn("always @(posedge in_clk) started <= 1'b1;", wrapper)
+        self.assertIn("wire eff_rst_n = started ? in_rst_n : 1'b0;", wrapper)
+        self.assertIn("assign bad = started & trig;", wrapper)
+
+        ti_script = build_sequential_tempinduct_script(
+            golden="/fixtures/g.v",
+            candidate="/fixtures/c.v",
+            top="TopModule",
+            maxsteps=10,
+            reset="rst_n",
+            reset_active_low=True,
+        )
+        self.assertIn("-tempinduct -tempinduct-def -maxsteps 10", ti_script)
+        self.assertIn("-set-at 1 in_rst_n 0 -set-at 2 in_rst_n 1", ti_script)
 
 
 if __name__ == "__main__":

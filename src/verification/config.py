@@ -31,6 +31,7 @@ class VerificationConfig:
     timeout_seconds: float = 120.0
     run_dir: Optional[Path] = None
     yosys_bin: Optional[Command] = None
+    yosys_abc_bin: Optional[Command] = None
     iverilog_bin: Optional[Command] = None
     vvp_bin: Optional[Command] = None
     mode: str = "formal"
@@ -130,6 +131,29 @@ def resolve_command(config_value: Optional[Command], key: str, default: str) -> 
         return env_value
     tools_value = find_tools_env().get(key)
     return tools_value or default
+
+
+def resolve_yosys_abc(config: VerificationConfig) -> Optional[Command]:
+    """Resolve the ``yosys-abc`` companion binary next to ``yosys`` or on PATH."""
+    if config.yosys_abc_bin:
+        return config.yosys_abc_bin
+    env_value = os.environ.get("YOSYS_ABC_BIN") or find_tools_env().get("YOSYS_ABC_BIN")
+    if env_value:
+        return env_value
+    yosys_cmd = resolve_command(config.yosys_bin, "YOSYS_BIN", "yosys")
+    if isinstance(yosys_cmd, str):
+        yosys_path = Path(yosys_cmd)
+        if yosys_path.is_file():
+            sibling = yosys_path.parent / "yosys-abc"
+            if sibling.is_file():
+                return str(sibling)
+    else:
+        # Custom multi-token command (e.g. [python, fake_yosys.py]): do not invoke real yosys-abc.
+        return None
+    import shutil
+
+    found = shutil.which("yosys-abc")
+    return found
 
 
 def probe_tool_version(command: Command) -> Optional[str]:
