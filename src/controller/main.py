@@ -33,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--top", default=None,
                    help="顶层模块名；不传则自动从 RTL 里检测")
     p.add_argument("--design-id", default="", help="设计标识，同一设计保持一致")
+    p.add_argument("--case", default="",
+                   help="用例名，决定 runs/<case> 目录；不传则自动推断")
     p.add_argument("--backend", default="mock", choices=["mock", "custom"],
                    help="传给 D 的后端：mock 不调模型，custom 真调")
     p.add_argument("--workdir", default="", help="产物目录，默认 runs/<用例名>")
@@ -86,7 +88,12 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
 
-    case = os.path.splitext(os.path.basename(rtl))[0]
+    stem = os.path.splitext(os.path.basename(rtl))[0]
+    # 公开用例的文件都叫 rtl.v，用文件名当用例名会互相覆盖；
+    # 这种通用文件名就退回到父目录名（case1..case8）。
+    if stem.lower() in ("rtl", "top", "design"):
+        stem = os.path.basename(os.path.dirname(rtl)) or stem
+    case = args.case or stem
     top = args.top or detect_top(rtl) or case
     design_id = args.design_id or top
     workdir = os.path.abspath(args.workdir or os.path.join("runs", case))
