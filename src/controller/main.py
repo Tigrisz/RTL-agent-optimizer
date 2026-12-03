@@ -36,8 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", default="mock", choices=["mock", "custom"],
                    help="传给 D 的后端：mock 不调模型，custom 真调")
     p.add_argument("--workdir", default="", help="产物目录，默认 runs/<用例名>")
-    p.add_argument("--max-iters", type=int, default=3, help="最多迭代轮数")
-    p.add_argument("--patience", type=int, default=2,
+    p.add_argument("--max-iters", type=int, default=5, help="最多迭代轮数")
+    p.add_argument("--patience", type=int, default=3,
                    help="连续多少轮没有改进就停止")
     p.add_argument("--target-area", type=float, default=None,
                    help="达到该面积即提前停止（需要 C 已接入）")
@@ -131,6 +131,9 @@ def main(argv=None) -> int:
     print(f"产物目录：{workdir}")
     print(f"  运行记录：{os.path.join(workdir, 'run.json')}")
     print(f"  报告：    {os.path.join(workdir, 'report.md')}")
+    if state.usage_total:
+        print(f"  模型用量：{state.model_calls} 次调用，"
+              f"{state.usage_total.get('total_tokens', 0)} token")
     if state.has_mock:
         print("\n注意：本次含 mock 数据，只能用于验证流程，不能写进实验结果。")
     return 0

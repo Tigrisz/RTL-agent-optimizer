@@ -15,6 +15,8 @@ class RunState:
         self.baseline: Optional[Dict[str, Any]] = None
         self.best: Optional[Dict[str, Any]] = None
         self.constraints: Optional[Dict[str, Any]] = None
+        self.usage_total: Dict[str, int] = {}
+        self.model_calls = 0
         self.stop_reason = ""
         self.has_mock = False
         self.records: List[Dict[str, Any]] = []
@@ -36,6 +38,8 @@ class RunState:
             "design_id": self.design_id,
             "backend": self.backend,
             "constraints": self.constraints,
+            "usage_total": self.usage_total,
+            "model_calls": self.model_calls,
             "stop_reason": self.stop_reason,
             "has_mock": self.has_mock,
             "baseline": self.baseline,
@@ -69,6 +73,13 @@ class RunState:
                 lines.append("- 延时约束：无")
             else:
                 lines.append(f"- 延时约束：≤ {limit} {unit}")
+        if self.usage_total:
+            lines.append(
+                "- 模型用量：调用 {calls} 次，输入 {p} / 输出 {c} / 合计 {t} token".format(
+                    calls=self.model_calls,
+                    p=self.usage_total.get("prompt_tokens", 0),
+                    c=self.usage_total.get("completion_tokens", 0),
+                    t=self.usage_total.get("total_tokens", 0)))
         if self.has_mock:
             lines.append("- ⚠️ 本次运行包含 mock 数据，**不能作为真实验证/评估结果**。")
         lines.append("")

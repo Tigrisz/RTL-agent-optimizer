@@ -101,6 +101,29 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None  # Do not forward credentials to redirected endpoints.
 
 
+def call_model_with_retry(prompt, config, timeout, attempts=2, backoff=2.0):
+    """对超时、429、5xx 这类瞬时错误重试一次；其余 4xx 直接抛出。"""
+    last = None
+    for index in range(attempts):
+        try:
+            return call_model(prompt, config, timeout, return_metadata=True)
+        except error.HTTPError as exc:
+            last = exc
+            if exc.code not in (429, 500, 502, 503, 504) or index + 1 >= attempts:
+                raise
+        except (TimeoutError, socket.timeout) as exc:
+            last = exc
+            if index + 1 >= attempts:
+                raise
+        except error.URLError as exc:
+            last = exc
+            if not isinstance(exc.reason, (TimeoutError, socket.timeout)) or index + 1 >= attempts:
+                raise
+        if backoff > 0:
+            time.sleep(backoff)
+    raise last
+
+
 def call_model(prompt, config, timeout, *, return_metadata=False):
     payload = {"model": config["LLM_MODEL"],
                           "messages": [{"role": "user", "content": prompt}],
@@ -134,6 +157,9 @@ def call_model(prompt, config, timeout, *, return_metadata=False):
 def extract_rtl(output):
     blocks = re.findall(r"^\s*```(verilog|systemverilog)\s*\n(.*?)^\s*```\s*$",
                         output, re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    if not blocks and output.lstrip().startswith("module"):
+        # 兜底：模型直接输出裸 Verilog，没有代码块围栏
+        blocks = [("verilog", output.strip())]
     if len(blocks) != 1:
         return None
     rtl = blocks[0][1].strip()
@@ -147,13 +173,19 @@ def extract_rtl(output):
 
 def extract_candidate(output, source, suffix):
     """Optionally apply one uniquely anchored local edit to this exact parent."""
-    if not output.lstrip().startswith("```json"):
+    text = output.strip()
+    if text.startswith("```"):
+        block = re.fullmatch(r"\s*`{3}json\s*\n(.*?)\n\s*`{3}\s*", output, re.DOTALL)
+        if block is None:
+            return extract_rtl(output)
+        payload = block[1]
+    elif text.startswith("{"):
+        # 模型经常直接吐裸 JSON，没有代码块围栏
+        payload = text
+    else:
         return extract_rtl(output)
-    block = re.fullmatch(r"\s*`{3}json\s*\n(.*?)\n\s*`{3}\s*", output, re.DOTALL)
-    if not block:
-        return None
     try:
-        edit = json.loads(block[1])
+        edit = json.loads(payload)
     except ValueError:
         return None
     if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
@@ -301,12 +333,13 @@ def optimize(current_rtl, feedback=None, *, output_dir="runs/optimization", env_
             if not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError()
             max_tokens = int(config.get("LLM_MAX_TOKENS", "2048"))
-            if not 64 <= max_tokens <= 8192 or config.get("LLM_THINKING", "disabled") not in ("enabled", "disabled"):
+            thinking = (config.get("LLM_THINKING") or "disabled").strip().lower()
+            if not 64 <= max_tokens <= 8192 or thinking not in ("enabled", "disabled"):
                 raise ValueError()
         except ValueError:
             return fail("config_error", "Set an HTTPS API base URL, model, API key and positive finite timeout.")
         try:
-            response = call_model(prompt, config, timeout, return_metadata=True)
+            response = call_model_with_retry(prompt, config, timeout)
             if isinstance(response, dict):
                 output = response["content"]
                 result["usage"] = response["usage"]
@@ -327,12 +360,22 @@ def optimize(current_rtl, feedback=None, *, output_dir="runs/optimization", env_
             return fail("api_error", "Model request failed or response envelope was invalid.")
     else:
         return fail("config_error", "Supported backends: custom, mock.")
+    try:
+        (run_dir / "response.md").write_text(output, encoding="utf-8")
+    except OSError:
+        pass
     if not output.strip():
         return fail("empty_output", "Model returned empty content.", "failed")
     extracted = extract_candidate(output, rtl, Path(current_rtl).suffix)
     if extracted is None:
         return fail("extraction_failed", "Expected complete RTL or a single uniquely anchored JSON edit.", "failed")
     code, extension = extracted
+    names = re.findall(r"(?m)^\s*module\s+([A-Za-z_][A-Za-z0-9_$]*)", code)
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        return fail("duplicate_module",
+                    "Candidate defines the same module more than once: " + ", ".join(repeated),
+                    "failed")
     top = context.get("top")
     if mode == "custom" and isinstance(top, str):
         original = module_headers(rtl)

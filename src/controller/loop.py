@@ -164,6 +164,8 @@ class Controller:
                        "error_type": "optimizer_exception", "error_log": str(exc),
                        "is_mock": True, "is_duplicate": False}
 
+            self._accumulate_usage(state, res.get("usage"))
+
             rec: Dict[str, Any] = {
                 "iteration": i,
                 "run_id": res.get("run_id"),
@@ -179,7 +181,10 @@ class Controller:
                 "equivalent": None,
                 "verify_method": None,
                 "proof_level": None,
+                "verify_error_type": None,
+                "verify_error_log": None,
                 "eval_status": None,
+                "eval_error_log": None,
                 "area": None,
                 "delay": None,
                 "delay_unit": delay_unit,
@@ -232,6 +237,8 @@ class Controller:
                 rec["equivalent"] = ver.get("equivalent")
                 rec["verify_method"] = ver.get("verification_method")
                 rec["proof_level"] = ver.get("proof_level")
+                rec["verify_error_type"] = ver.get("error_type")
+                rec["verify_error_log"] = (ver.get("error_log") or "")[:400] or None
 
             # ---- C 评估（只有验证通过才做，遵循“先验证后评估”）----
             ev = None
@@ -249,6 +256,7 @@ class Controller:
                 rec["area"] = ev.get("area")
                 rec["delay"] = ev.get("delay")
                 rec["timing_met"] = ev.get("timing_met")
+                rec["eval_error_log"] = (ev.get("error_log") or "")[:400] or None
 
             # ---- 决策 ----
             decision, reason = self._decide(ver, ev, best_area, verified_ok,
@@ -281,6 +289,21 @@ class Controller:
         state.stop_reason = stop_reason
         state.save(self.workdir)
         return state
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _accumulate_usage(state: RunState, usage) -> None:
+        """把每轮的 token 用量累加到整次运行的总账上。"""
+        if not isinstance(usage, dict) or not usage:
+            return
+        counted = False
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = usage.get(key)
+            if isinstance(value, int):
+                state.usage_total[key] = state.usage_total.get(key, 0) + value
+                counted = True
+        if counted:
+            state.model_calls += 1
 
     # ------------------------------------------------------------------
     @staticmethod
