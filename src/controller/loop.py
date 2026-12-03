@@ -334,8 +334,13 @@ class Controller:
     # ------------------------------------------------------------------
     @staticmethod
     def _feedback(res, ver, ev, state, tried):
+        missing = [name for name, value in (("verify", ver), ("evaluate", ev))
+                   if value is None]
         return {
-            "is_mock": bool(res.get("is_mock")) or ver is None or ev is None,
+            # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
+            # 之前把“C 未运行”也算成 mock，会让模型误以为真实反例是演示数据。
+            "is_mock": bool(res.get("is_mock")),
+            "missing_stages": missing,
             "candidate_id": res.get("run_id"),
             "verify": ver,
             "evaluate": ev,
