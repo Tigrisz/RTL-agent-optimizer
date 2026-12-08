@@ -42,6 +42,11 @@ class Controller:
                  target_area: Optional[float] = None,
                  time_budget_s: float = 600.0,
                  verify_config: Optional[Dict[str, Any]] = None,
+                 objective: str = "score",
+                 max_delay_ratio: float = 1.35,
+                 max_area_ratio: float = 1.10,
+                 reasoner_fallback: bool = False,
+                 max_reasoner_calls: int = 1,
                  log: Callable[[str], None] = print) -> None:
         self.workdir = workdir
         self.case = case
@@ -53,6 +58,11 @@ class Controller:
         self.target_area = target_area
         self.time_budget_s = time_budget_s
         self.verify_config = dict(verify_config or {})
+        self.objective = objective if objective in ("score", "area") else "score"
+        self.max_delay_ratio = max_delay_ratio
+        self.max_area_ratio = max_area_ratio
+        self.reasoner_fallback = reasoner_fallback
+        self.max_reasoner_calls = max(0, int(max_reasoner_calls))
         self.log = log
 
         self.optimizer, self.opt_note = load_optimizer()
@@ -82,6 +92,25 @@ class Controller:
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _hw_score(base_eval: Optional[Dict[str, Any]],
+                  cand_eval: Optional[Dict[str, Any]]) -> Optional[float]:
+        """计算与评分公式一致的硬件综合收益：0.5 * 面积降幅 + 0.3 * 延时降幅。"""
+        if not isinstance(base_eval, dict) or not isinstance(cand_eval, dict):
+            return None
+        b_area = base_eval.get("area")
+        c_area = cand_eval.get("area")
+        b_delay = base_eval.get("delay")
+        c_delay = cand_eval.get("delay")
+        if not (isinstance(b_area, (int, float)) and b_area > 0 and isinstance(c_area, (int, float))):
+            return None
+        if not (isinstance(b_delay, (int, float)) and isinstance(c_delay, (int, float))):
+            return None
+        area_gain = (b_area - c_area) / float(b_area)
+        delay_gain = ((b_delay - c_delay) / float(b_delay)) if b_delay > 0 else 0.0
+        return round(0.5 * area_gain + 0.3 * delay_gain, 6)
+
+    # ------------------------------------------------------------------
     def run(self, baseline_path: str, parameters: Optional[Dict] = None,
             constraints: Optional[Dict] = None) -> RunState:
         parameters = parameters or {}
@@ -96,27 +125,50 @@ class Controller:
 
         state = RunState(self.case, self.top, self.design_id, self.backend)
         state.constraints = dict(constraints)
-        context = {
-            "design_id": self.design_id,
-            "top": self.top,
-            "parameters": parameters,
-            "constraints": constraints,
-        }
 
         verify_cfg = dict(self.verify_config)
         if not verify_cfg.get("top"):
             verify_cfg["top"] = self.top
 
+        eval_constraints = dict(constraints)
+        if not eval_constraints.get("top"):
+            eval_constraints["top"] = self.top
+        if not eval_constraints.get("report_dir"):
+            eval_constraints["report_dir"] = os.path.join(self.workdir, "eval_reports")
+
         # ---- 基线评估（C 未接入就留空）----
         baseline_eval = None
         if self.evaluator is not None:
             try:
-                baseline_eval = self.evaluator(baseline_path, constraints)
+                baseline_eval = self.evaluator(baseline_path, eval_constraints)
             except Exception as exc:  # noqa: BLE001
                 self.log(f"[基线] 评估失败：{exc}")
                 baseline_eval = {"status": "error", "area": None, "delay": None,
                                  "timing_met": None, "error_type":
                                  "evaluator_exception", "error_log": str(exc)}
+        if baseline_eval and state.constraints.get("delay_unit") is None:
+            state.constraints["delay_unit"] = baseline_eval.get("delay_unit")
+            eval_constraints["delay_unit"] = baseline_eval.get("delay_unit")
+            delay_unit = state.constraints["delay_unit"]
+
+        # 若未显式指定延时上限且基线延时有效，自动设置 1.35x 护栏上限（便于隐藏用例统一运行）
+        if (not has_timing_limit and baseline_eval
+                and baseline_eval.get("status") == "success"
+                and isinstance(baseline_eval.get("delay"), (int, float))
+                and baseline_eval["delay"] > 0):
+            auto_limit = round(baseline_eval["delay"] * self.max_delay_ratio, 4)
+            eval_constraints["delay_limit"] = auto_limit
+            state.constraints["delay_limit"] = auto_limit
+            baseline_eval["timing_met"] = True
+            has_timing_limit = True
+
+        context = {
+            "design_id": self.design_id,
+            "top": self.top,
+            "parameters": parameters,
+            "constraints": dict(state.constraints),
+            "objective": self.objective,
+        }
 
         # 基线先复制成 best.v：即使一轮都没接受，产物目录里也有可用的最优文件
         best_path = os.path.join(self.workdir, "best.v")
@@ -130,7 +182,7 @@ class Controller:
             "evaluate": baseline_eval,
         }
         state.best = {"rtl": best_path, "source": "baseline",
-                      "evaluate": baseline_eval, "iteration": 0}
+                      "evaluate": baseline_eval, "iteration": 0, "hw_score": 0.0}
         self.log(f"[基线] {baseline_path}")
         if baseline_eval:
             self.log(f"       面积={baseline_eval.get('area')} "
@@ -142,21 +194,52 @@ class Controller:
         no_improve = 0
         stop_reason = "max_iters"
         current_rtl = baseline_path
-        best_area = (baseline_eval or {}).get("area")
-        # 连续被 B 判不等价的次数；用于限制“定点修复”的轮数
+        base_area = (baseline_eval or {}).get("area")
+        best_area = base_area
+        best_hw_score = 0.0
+        # 连续被 B 判不等价 / 连续超延时的次数；分别用于限制定点修复轮数
         consecutive_verify_fail = 0
+        consecutive_timing_repair = 0
+        reasoner_calls = 0
+        seen_metrics: set[tuple[float, float]] = set()
+        if (baseline_eval and baseline_eval.get("status") == "success"
+                and isinstance(baseline_eval.get("area"), (int, float))
+                and isinstance(baseline_eval.get("delay"), (int, float))):
+            seen_metrics.add((round(float(baseline_eval["area"]), 4),
+                              round(float(baseline_eval["delay"]), 4)))
+        same_metric_streak = 0
+        base_cells = (baseline_eval or {}).get("cell_count")
+        is_tiny = isinstance(base_cells, int) and base_cells <= 35
 
         for i in range(1, self.max_iters + 1):
             if time.time() - started > self.time_budget_s:
                 stop_reason = "time_budget"
                 break
 
+            use_reasoner = False
+            call_feedback = feedback
+            if (self.backend == "custom" and self.reasoner_fallback
+                    and reasoner_calls < self.max_reasoner_calls
+                    and feedback is not None
+                    and best_hw_score <= 0.0):
+                non_tiny = base_cells is None or base_cells >= 50
+                escalate = (
+                    bool(feedback.get("timing_repair"))
+                    or (bool(feedback.get("repair")) and non_tiny and consecutive_verify_fail >= 2)
+                    or (no_improve >= 2)
+                )
+                if escalate:
+                    use_reasoner = True
+                    reasoner_calls += 1
+                    call_feedback = dict(feedback)
+                    call_feedback["use_reasoner"] = True
+
             t0 = time.time()
-            self.log(f"[{i}] 调 D 生成候选 ...")
+            self.log(f"[{i}] 调 D 生成候选" + (" (reasoner)" if use_reasoner else "") + " ...")
             try:
                 res = self.optimizer(
                     current_rtl=current_rtl,
-                    feedback=feedback,
+                    feedback=call_feedback,
                     context=context,
                     history_path=history_path,
                     backend=self.backend,
@@ -190,10 +273,31 @@ class Controller:
                 "area": None,
                 "delay": None,
                 "delay_unit": delay_unit,
+                "delay_ltp": None,
                 "timing_met": None,
+                "hw_score": None,
+                "used_reasoner": use_reasoner,
                 "decision": "",
                 "reason": "",
             }
+
+            # ---- 重复候选 ----
+            if res.get("is_duplicate") or res.get("error_type") == "duplicate":
+                rec["is_duplicate"] = True
+                rec["decision"] = "duplicate"
+                rec["reason"] = f"与 {res.get('duplicate_of') or '历史候选'} 重复"
+                state.add(rec)
+                self.log("    重复候选，跳过验证与评估")
+                no_improve += 1
+                tried.append(res.get("strategy"))
+                feedback = self._feedback(res, None, None, state, tried)
+                if no_improve >= self.patience:
+                    stop_reason = "no_improve"
+                    break
+                if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
+                    stop_reason = "tiny_converged"
+                    break
+                continue
 
             # ---- 生成失败 ----
             if res.get("status") != "success" or not res.get("candidate_path"):
@@ -206,19 +310,8 @@ class Controller:
                 if no_improve >= self.patience:
                     stop_reason = "no_improve"
                     break
-                continue
-
-            # ---- 重复候选 ----
-            if res.get("is_duplicate"):
-                rec["decision"] = "duplicate"
-                rec["reason"] = f"与 {res.get('duplicate_of')} 重复"
-                state.add(rec)
-                self.log("    重复候选，跳过验证与评估")
-                no_improve += 1
-                tried.append(res.get("strategy"))
-                feedback = self._feedback(res, None, None, state, tried)
-                if no_improve >= self.patience:
-                    stop_reason = "no_improve"
+                if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
+                    stop_reason = "tiny_converged"
                     break
                 continue
 
@@ -248,58 +341,109 @@ class Controller:
                                and ver.get("equivalent") is True)
             if verified_ok and self.evaluator is not None:
                 try:
-                    ev = self.evaluator(res["candidate_path"], constraints)
+                    ev = self.evaluator(res["candidate_path"], eval_constraints)
                 except Exception as exc:  # noqa: BLE001
                     ev = {"status": "error", "area": None, "delay": None,
                           "timing_met": None, "error_type": "evaluator_exception",
                           "error_log": str(exc)}
+            hw_score = None
             if ev is not None:
                 rec["eval_status"] = ev.get("status")
                 rec["area"] = ev.get("area")
                 rec["delay"] = ev.get("delay")
+                rec["delay_unit"] = ev.get("delay_unit") or delay_unit
+                rec["delay_ltp"] = ev.get("delay_ltp")
                 rec["timing_met"] = ev.get("timing_met")
                 rec["eval_error_log"] = (ev.get("error_log") or "")[:400] or None
+                hw_score = self._hw_score(baseline_eval, ev)
+                rec["hw_score"] = hw_score
 
             # ---- 决策 ----
-            decision, reason = self._decide(ver, ev, best_area, verified_ok,
-                                            has_timing_limit)
+            decision, reason = self._decide(
+                ver, ev, best_area, verified_ok, has_timing_limit,
+                objective=self.objective,
+                best_hw_score=best_hw_score,
+                hw_score=hw_score,
+                base_area=base_area,
+                max_area_ratio=self.max_area_ratio,
+            )
             rec["decision"], rec["reason"] = decision, reason
 
             repair = False
+            timing_repair = False
             if decision == "accepted":
                 best_area = rec["area"]
+                if hw_score is not None:
+                    best_hw_score = hw_score
                 shutil.copyfile(res["candidate_path"], best_path)
                 state.best = {"rtl": best_path, "source": res.get("run_id"),
-                              "evaluate": ev, "iteration": i}
+                              "evaluate": ev, "iteration": i,
+                              "hw_score": hw_score}
                 current_rtl = res["candidate_path"]
                 consecutive_verify_fail = 0
+                consecutive_timing_repair = 0
                 no_improve = 0
-            elif decision == "rejected_verify" and consecutive_verify_fail < 2:
+                same_metric_streak = 0
+                if isinstance(rec["area"], (int, float)) and isinstance(rec["delay"], (int, float)):
+                    seen_metrics.add((round(float(rec["area"]), 4),
+                                      round(float(rec["delay"]), 4)))
+            elif decision == "rejected_verify" and consecutive_verify_fail < (1 if best_hw_score >= 0.03 else 2):
                 # 定点修复：把被拒的候选当作下一轮输入，只针对反例修补。
-                # 修两轮还不行就放弃，回到已验证的最优版本换策略。
                 consecutive_verify_fail += 1
+                consecutive_timing_repair = 0
                 current_rtl = res["candidate_path"]
                 repair = True
                 rec["repair_round"] = consecutive_verify_fail
                 no_improve += 1
+                same_metric_streak = 0
+            elif (verified_ok
+                  and ev is not None
+                  and ev.get("status") == "success"
+                  and rec["area"] is not None
+                  and consecutive_timing_repair < 1
+                  and ((decision == "rejected_timing" and (best_area is None or rec["area"] < best_area))
+                       or (decision == "rejected_metric" and best_area is not None and rec["area"] <= best_area * 0.95))):
+                # Pareto 踏板：等价候选面积明显缩小（或降幅 >= 5%）但延时未达最优，给 1 轮在保留面积收益基础上压缩关键路径的机会
+                consecutive_timing_repair += 1
+                consecutive_verify_fail = 0
+                current_rtl = res["candidate_path"]
+                timing_repair = True
+                no_improve += 1
+                same_metric_streak = 0
             else:
                 # 其它失败（超时、语法错、指标不达标）直接回到最优版本
                 current_rtl = best_path
                 consecutive_verify_fail = 0
+                consecutive_timing_repair = 0
                 no_improve += 1
+                if (verified_ok and isinstance(rec["area"], (int, float))
+                        and isinstance(rec["delay"], (int, float))):
+                    m_key = (round(float(rec["area"]), 4), round(float(rec["delay"]), 4))
+                    if m_key in seen_metrics:
+                        same_metric_streak += 1
+                    else:
+                        seen_metrics.add(m_key)
+                        same_metric_streak = 0
+                else:
+                    same_metric_streak = 0
 
             tried.append(res.get("strategy"))
             state.add(rec)
             self.log(f"    {decision}：{reason}")
             reference_text = ""
-            if repair:
+            if repair or timing_repair:
                 try:
                     with open(best_path, encoding="utf-8") as fh:
                         reference_text = fh.read()
                 except OSError:
                     reference_text = ""
-            feedback = self._feedback(res, ver, ev, state, tried, repair=repair,
-                                      reference_rtl=reference_text)
+            feedback = self._feedback(
+                res, ver, ev, state, tried,
+                repair=repair,
+                timing_repair=timing_repair,
+                reference_rtl=reference_text,
+                metric_plateau=(same_metric_streak >= 1),
+            )
 
             if self.target_area is not None and best_area is not None \
                     and best_area <= self.target_area:
@@ -307,6 +451,14 @@ class Controller:
                 break
             if no_improve >= self.patience:
                 stop_reason = "no_improve"
+                break
+            if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
+                stop_reason = "tiny_converged"
+                break
+            # 成本感知早停：已取得显著正收益（>= 3%）且连续 2 轮无新进展且不在定点修复/踏板轮，节省 token 与耗时
+            if (self.backend == "custom" and best_hw_score >= 0.03
+                    and no_improve >= 2 and not repair and not timing_repair):
+                stop_reason = "high_gain_converged"
                 break
 
         state.stop_reason = stop_reason
@@ -330,7 +482,9 @@ class Controller:
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _decide(ver, ev, best_area, verified_ok, has_timing_limit=False):
+    def _decide(ver, ev, best_area, verified_ok, has_timing_limit=False,
+                *, objective="area", best_hw_score=0.0, hw_score=None,
+                base_area=None, max_area_ratio=1.10):
         if ver is None:
             return "unverified", "B 未接入，本轮不参与最优评选"
         if ver.get("status") in ("error", "timeout"):
@@ -350,19 +504,27 @@ class Controller:
         area = ev.get("area")
         if area is None:
             return "eval_error", "C 返回成功但没有面积数据"
+        if base_area is not None and base_area > 0 and area > base_area * max_area_ratio:
+            return "rejected_metric", f"面积 {area} 超过基线护栏上限 ({base_area * max_area_ratio:.3f})"
+        if objective == "score" and hw_score is not None:
+            if hw_score <= best_hw_score + 1e-6:
+                return "rejected_metric", f"综合收益 {hw_score:+.4f} 未优于当前最优 {best_hw_score:+.4f}"
+            return "accepted", f"综合收益提升至 {hw_score:+.4f}（面积 {area}，延时 {ev.get('delay')}）"
         if best_area is not None and area >= best_area:
             return "rejected_metric", f"面积 {area} 未优于当前最优 {best_area}"
         return "accepted", f"面积 {area} 下降且延时达标"
 
     # ------------------------------------------------------------------
     @staticmethod
-    def _feedback(res, ver, ev, state, tried, repair=False, reference_rtl=""):
+    def _feedback(res, ver, ev, state, tried, repair=False,
+                  timing_repair=False, reference_rtl="", metric_plateau=False):
         missing = [name for name, value in (("verify", ver), ("evaluate", ev))
                    if value is None]
         payload = {
             "repair": repair,
+            "timing_repair": timing_repair,
+            "metric_plateau": bool(metric_plateau),
             # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
-            # 之前把“C 未运行”也算成 mock，会让模型误以为真实反例是演示数据。
             "is_mock": bool(res.get("is_mock")),
             "missing_stages": missing,
             "candidate_id": res.get("run_id"),
@@ -371,6 +533,6 @@ class Controller:
             "baseline": state.baseline,
             "tried_strategies": [t for t in tried if t],
         }
-        if repair and reference_rtl:
+        if (repair or timing_repair) and reference_rtl:
             payload["reference_rtl"] = reference_rtl
         return payload
