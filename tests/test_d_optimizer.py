@@ -1,0 +1,264 @@
+import tempfile, unittest, json
+from pathlib import Path
+from src.optimization.optimizer import Optimizer, digest, RULES
+from src.optimization.rule_rewriter import generate
+from src.optimization.experiment import pareto,gain,token_count
+# Synthetic snippets test Python behavior only; never performance benchmark cases.
+RTL='module unit(input a,input b,output y); assign y=a & b; endmodule'
+class TestD(unittest.TestCase):
+    def test_rules(self):
+        self.assertEqual(len(RULES),24)
+        self.assertEqual(list(generate('module m; assign y=a?b:b; endmodule'))[0][0],'R11')
+        r=list(generate('module m(input [7:0] a,input b,output [7:0] y); assign y=a+b; endmodule'))
+        self.assertEqual(len(r),2); self.assertIn('assign y[3:2]',r[0][2])
+    def test_mock_client_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)/'gold.v'; p.write_text(RTL)
+            def fake(prompt,**kw): return {'rtl':RTL.replace('a & b','b & a'),'strategy':'test'}, {'total_tokens':11}
+            o=Optimizer(Path(t)/'out',yosys='__missing_yosys__',client=fake)
+            fb={'top':'unit','run_id':'test'}; a=o.optimize(p,fb); b=o.optimize(p,fb)
+            self.assertEqual(a['status'],'success'); self.assertEqual(a['verification_status'],'not_run'); self.assertEqual(b['error_type'],'duplicate'); self.assertEqual(p.read_text(),RTL); self.assertEqual(a['usage']['total_tokens'],11)
+    def test_no_llm(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t)/'gold.v'; p.write_text(RTL); o=Optimizer(Path(t)/'out',yosys='__missing_yosys__',enable_llm=False)
+            self.assertEqual(o.optimize(p)['error_type'],'no_rule_candidate')
+    def test_score(self):
+        a={'area':100,'delay':10}; b={'area':80,'delay':9,'status':'success'}
+        self.assertAlmostEqual(gain(a,b),.13); self.assertEqual(pareto([a,b]),[b]); self.assertIsNone(token_count({})); self.assertEqual(token_count({'prompt_tokens':2,'completion_tokens':3}),5)
+
+
+class TestControllerAdapter(unittest.TestCase):
+    def test_controller_mock_adapter(self):
+        from src.optimization import optimize
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'gold.v'
+            p.write_text(RTL, encoding='utf-8')
+            history_path = root / 'case_run' / 'history.jsonl'
+            res = optimize(
+                current_rtl=str(p),
+                feedback=None,
+                context={'top': 'unit', 'constraints': {'delay_limit': 10}},
+                history_path=str(history_path),
+                backend='mock',
+            )
+            self.assertEqual(res['status'], 'success')
+            self.assertTrue(res['is_mock'])
+            self.assertFalse(res['is_duplicate'])
+            self.assertTrue(Path(res['candidate_path']).is_file())
+            self.assertEqual(Path(res['candidate_path']).parent.parent, history_path.parent.resolve())
+            self.assertEqual(Path(res['candidate_path']).read_text(encoding='utf-8'), RTL)
+
+    def test_controller_custom_adapter_feedback_and_duplicate(self):
+        from unittest.mock import patch
+        from src.controller.loop import Controller
+        from src.optimization import optimize
+        import src.optimization.optimizer as opt_mod
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'gold.v'
+            p.write_text(RTL, encoding='utf-8')
+            history_path = root / 'custom_run' / 'history.jsonl'
+            prompts = []
+
+            def fake_llm(prompt, **kw):
+                prompts.append(prompt)
+                if len(prompts) == 1:
+                    return {'rtl': RTL.replace('a & b', 'b & a'), 'strategy': 'commute'}, {'total_tokens': 15}
+                return {'rtl': RTL.replace('a & b', 'b & a'), 'strategy': 'repeat'}, {'total_tokens': 12}
+
+            with patch.object(opt_mod, '_load_default_envs', lambda: None), \
+                 patch.dict('os.environ', {'YOSYS_BIN': '__missing_yosys__'}), \
+                 patch.object(opt_mod, 'llm_generate', fake_llm):
+                r1 = optimize(
+                    current_rtl=str(p),
+                    feedback=None,
+                    context={'top': 'unit', 'constraints': {'delay_limit': 10}},
+                    history_path=str(history_path),
+                    backend='custom',
+                )
+                self.assertEqual(r1['status'], 'success')
+                self.assertFalse(r1['is_mock'])
+                self.assertFalse(r1['is_duplicate'])
+                self.assertTrue(history_path.is_file())
+
+                fb = {
+                    'repair': True,
+                    'reference_rtl': RTL,
+                    'candidate_id': r1['run_id'],
+                    'verify': {'status': 'failed', 'equivalent': False, 'error_type': 'not_equivalent', 'error_log': 'cex'},
+                    'evaluate': {'status': 'success', 'area': 10.0, 'delay': 3, 'timing_met': True, 'cell_area': {'AND2_X1': 10.0}},
+                    'baseline': {'rtl': str(p), 'evaluate': {'area': 12.0, 'delay': 4}},
+                }
+                r2 = optimize(
+                    current_rtl=r1['candidate_path'],
+                    feedback=fb,
+                    context={'top': 'unit', 'constraints': {'delay_limit': 10}},
+                    history_path=str(history_path),
+                    backend='custom',
+                )
+                self.assertEqual(r2['status'], 'failed')
+                self.assertEqual(r2['error_type'], 'duplicate')
+                self.assertTrue(r2['is_duplicate'])
+                self.assertEqual(r2['duplicate_of'], r1['run_id'])
+                self.assertIn('Mode: repair', prompts[1])
+                self.assertIn('Verified reference RTL:', prompts[1])
+                self.assertIn('AND2_X1', prompts[1])
+                self.assertIn('"delay_limit": 10', prompts[1])
+
+                hist_lines = [json.loads(line) for line in history_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+                self.assertEqual(hist_lines[0]['area'], 10.0)
+                self.assertFalse(hist_lines[0]['equivalent'])
+                self.assertIsNotNone(hist_lines[0]['gain'])
+
+                decision, reason = Controller._decide(None, None, None, False)
+                self.assertEqual(decision, 'unverified')
+                self.assertTrue(reason)
+
+    def test_rule_diversity_rotates_strategy_id(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'gold.v'
+            p.write_text(RTL, encoding='utf-8')
+            calls = []
+
+            def fake(prompt, **kw):
+                calls.append(prompt)
+                idx = len(calls)
+                return {'rtl': f'module unit(input a,input b,output y); wire t{idx}; assign t{idx}=a&b; assign y=t{idx}; endmodule', 'strategy': f's{idx}'}, {'total_tokens': 10}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            r1 = o.optimize(p, {'top': 'unit', 'run_id': 'div'})
+            r2 = o.optimize(p, {'top': 'unit', 'run_id': 'div'})
+            self.assertEqual(r1['status'], 'success')
+            self.assertEqual(r2['status'], 'success')
+            self.assertNotEqual(r1['strategy_id'], r2['strategy_id'])
+
+    def test_pipeline_register_heavy_prioritizes_pipeline_rules(self):
+        with tempfile.TemporaryDirectory() as t:
+            o = Optimizer(Path(t) / 'out', yosys='__missing_yosys__')
+            profile = {'tags': ['register', 'add', 'arithmetic', 'pipeline'], 'ff_bits': 128}
+            ranked = o._rank_rules(profile, history=[], scope='s', mode='explore', seq_ratio=0.77)
+            self.assertIn(ranked[0][0], ('R21', 'R22', 'R18'))
+            self.assertNotEqual(ranked[0][0], 'R19')
+
+    def test_duplicate_recovery_retries_once_and_sums_tokens(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'gold.v'
+            p.write_text(RTL, encoding='utf-8')
+            calls = []
+
+            def fake(prompt, **kw):
+                calls.append(prompt)
+                if len(calls) <= 2:
+                    # 1st call succeeds, 2nd call returns duplicate, 3rd call (retry) recovers with novel RTL
+                    rtl = RTL.replace('a & b', 'b & a')
+                    u = {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
+                else:
+                    rtl = 'module unit(input a,input b,output y); assign y = ~(~a | ~b); endmodule'
+                    u = {'prompt_tokens': 20, 'completion_tokens': 7, 'total_tokens': 27}
+                return {'rtl': rtl, 'strategy': f'c{len(calls)}'}, u
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            r1 = o.optimize(p, {'top': 'unit', 'run_id': 'dup_rec'})
+            self.assertEqual(r1['status'], 'success')
+            r2 = o.optimize(p, {'top': 'unit', 'run_id': 'dup_rec'})
+            self.assertEqual(r2['status'], 'success')
+            self.assertFalse(r2['is_duplicate'])
+            self.assertEqual(len(calls), 3)
+            self.assertIn('CRITICAL: Previous attempt produced duplicate RTL', calls[2])
+            self.assertEqual(r2['usage']['total_tokens'], 42)
+
+    def test_parse_json_object_recovers_from_extra_data(self):
+        from src.optimization.llm_client import _parse_json_object
+        raw = '```json\n{"rtl": "module m; endmodule", "strategy": "ok"}\n```\nTrailing explanation text!'
+        obj = _parse_json_object(raw)
+        self.assertEqual(obj['rtl'], 'module m; endmodule')
+        self.assertEqual(obj['strategy'], 'ok')
+
+    def test_structural_hints_and_reasoner_routing(self):
+        from src.optimization.analyzer import analyze
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            pipe_v = root / 'pipe.v'
+            pipe_v.write_text(
+                'module pipe(input clk, input [7:0] a, b, output reg [7:0] y);\n'
+                '  reg [7:0] a_ff1, b_ff1, a_ff2, b_ff2;\n'
+                '  always @(posedge clk) begin a_ff1 <= a; b_ff1 <= b; end\n'
+                '  always @(posedge clk) begin a_ff2 <= a_ff1; b_ff2 <= b_ff1; y <= a_ff2 + b_ff2; end\n'
+                'endmodule\n',
+                encoding='utf-8',
+            )
+            prof = analyze(pipe_v, 'pipe', yosys='__missing_yosys__')
+            self.assertTrue(any('operand_delay_chain' in h for h in prof['structural_hints']))
+
+            calls = []
+
+            def fake(prompt, **kw):
+                calls.append((prompt, kw))
+                return {'rtl': pipe_v.read_text().replace('a_ff2 + b_ff2', 'b_ff2 + a_ff2'), 'strategy': 'r'}, {'total_tokens': 25}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            res = o.optimize(pipe_v, {'top': 'pipe', 'use_reasoner': True})
+            self.assertEqual(res['status'], 'success')
+            self.assertEqual(calls[0][1].get('model'), 'deepseek-reasoner')
+            self.assertGreaterEqual(calls[0][1].get('max_tokens'), 8192)
+            self.assertIn('operand_delay_chain', calls[0][0])
+
+    def test_auto_interface_and_verilog_fallback_parser(self):
+        from src.optimization.llm_client import _parse_default_interface, _parse_json_object
+        routes = (
+            '0.0.0.0/1 via 172.19.0.2 dev eth3 proto kernel metric 1\n'
+            'default via 10.11.32.254 dev eth1 proto kernel metric 35 onlink\n'
+            'default via 192.168.1.1 dev tun0 metric 5\n'
+            '128.0.0.0/1 via 172.19.0.2 dev eth3 proto kernel metric 1\n'
+        )
+        self.assertEqual(_parse_default_interface(routes), 'eth1')
+
+        raw_fence = 'Here is the optimized RTL:\n```verilog\nmodule m(input a, output y); assign y = a; endmodule\n```\n'
+        obj = _parse_json_object(raw_fence)
+        self.assertIn('module m', obj['rtl'])
+        self.assertIn('endmodule', obj['rtl'])
+
+    def test_semantic_contracts_and_counterexample_diagnosis(self):
+        from src.optimization.analyzer import analyze
+        from src.optimization.optimizer import _summarize_counterexample
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / 'partial_rst.v'
+            p.write_text(
+                'module stack_t(input clk, input Rst, input EN, input [3:0] d, output reg EMPTY, output reg FULL, output reg [3:0] q);\n'
+                '  reg [2:0] SP;\n'
+                '  always @(posedge clk) begin\n'
+                '    if (EN) begin\n'
+                '      if (Rst == 1) begin\n'
+                '        SP = 3\'d4;\n'
+                '        EMPTY = 1\'b1;\n'
+                '        q = 4\'h0;\n'
+                '      end else begin\n'
+                '        FULL = (SP == 0);\n'
+                '        EMPTY = SP[2];\n'
+                '        q = 4\'hx;\n'
+                '      end\n'
+                '    end\n'
+                '  end\n'
+                'endmodule\n',
+                encoding='utf-8',
+            )
+            prof = analyze(p, 'stack_t', yosys='__missing_yosys__')
+            contracts = ' '.join(prof.get('semantic_contracts') or [])
+            self.assertIn('sequential_blocking_assign', contracts)
+            self.assertIn('partial_reset_registers', contracts)
+            self.assertIn('FULL', contracts)
+            self.assertIn('explicit_x_dont_care', contracts)
+
+        diag = _summarize_counterexample({
+            'equivalent': False,
+            'error_log': 'counterexample found (step 4): gate_EMPTY=1(0x1), gate_FULL=0(0x0), gold_EMPTY=1(0x1), gold_FULL=1(0x1), in_EN=1(0x1), in_Rst=0(0x0)',
+        })
+        self.assertIn('step 4', diag)
+        self.assertIn('FULL (candidate=0(0x0) vs golden=1(0x1))', diag)
+        self.assertIn('EN=1(0x1)', diag)
+
+if __name__=='__main__': unittest.main()

@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.d.example
 tools.env
 
 # Python 环境与缓存

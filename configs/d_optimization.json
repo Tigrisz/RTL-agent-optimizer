@@ -1,0 +1,1 @@
+{"version":"1.0","entrypoint":"python -m src.optimization.experiment","modes":{"fast":{"max_candidates":9,"beam_width":2},"balanced":{"max_candidates":24,"beam_width":3},"max":{"max_candidates":60,"beam_width":5}},"hardware_utility":{"area":0.5,"delay":0.3},"note":"Reference configuration; runtime CLI flags override built-in modes. Logic depth is not physical timing."}

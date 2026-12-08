@@ -1,418 +1,608 @@
-"""Single-candidate generation; no verification or PPA evaluation."""
-
-import json
 import hashlib
-import math
+import json
 import os
-import time
-from datetime import datetime, timezone
-from pathlib import Path
 import re
-import socket
-from urllib import error, parse, request
-from uuid import uuid4
+import shutil
+import time
+import uuid
+from pathlib import Path
 
-from .feedback import performance_summary
-from .structures import module_headers, opportunities
+from .analyzer import analyze, strip_comments
+from .llm_client import LLMError, generate as llm_generate, load_env
+from .rule_rewriter import generate as rules_generate
 
+RULES = json.loads(Path(__file__).with_name("rules.json").read_text(encoding="utf-8"))
 
-STRATEGIES = {
-    "pipeline_partial_sum": "检查目标操作数是否在相同使能、复位和有效拍下传递，迟到项是否单比特进位。若成立，在延迟线前计算扩位局部和，延迟该和，在原级补进位。保留空拍输出、吞吐与参数语义。",
-    "pipeline_block_carry": "针对目标段尝试分块预计算局部和与进位传播条件，在原级合并迟到的进位；检查校正链深度、寄存位数、复位和气泡行为。",
-    "shared_add_sub": "核对所列两个操作数的加减法是否互斥且宽度兼容。尝试共用一条受控加减链，保留比较、符号、截断、回绕为零等边界行为。",
-    "parallel_sign_control": "保留并行的和与差以缩短控制到进位的路径，提取重复比较、符号选择和零判定；核对等幅及溢出边界。",
-    "repair_interface": "按原顶层、参数、端口与语法定位验证器报告的问题，仅修复出错片段。",
-    "area_simplify": "删除冗余位宽转换（如 8'(...)、9'($unsigned(x))、>> 0）和无意义的 ? 1 : 0，用直接比较、直接赋值、隐式截断和 {1'b0, x} 位拼接代替；同时保守简化常量与冗余逻辑，保持位宽及符号语义。",
-    "resource_share": "仅在运算互斥且位宽、符号兼容时尝试共享；新增选择器可能恶化关键路径，不增加周期。",
-    "timing_restructure": "检查关键路径和运算树结构，在不改变周期行为的前提下改善时序。",
-    "repair_equivalence": "优先根据不等价反馈修复位宽、符号、边界和时序语义，暂缓激进优化。",
-    "arithmetic_restructure": "检查算术表达式与运算树；仅使用保持溢出、截断、符号和周期语义的变换，收益必须实测。",
-    "control_simplify": "检查重复条件、选择器与公共子表达式；保持分支优先级、默认行为且不引入锁存器。",
-}
+_REGISTER_RULES = {"R21", "R18", "R22", "R17", "R24", "R23", "R20", "R19"}
+_PIPELINE_CORE_RULES = {"R21", "R18", "R22"}
+_TIMING_REPAIR_RULES = {"R07", "R08", "R09", "R12", "R16", "R22"}
 
 
-def select_strategy(feedback, plans=None, performance=None):
-    verify = feedback.get("verify") or {}
-    evaluate = feedback.get("evaluate") or {}
-    tried = feedback.get("tried_strategies") or []
-    if feedback.get("repair") and verify.get("status") in ("failed", "error"):
-        # A 把被拒候选作为 current_rtl 传了进来，本轮只修反例指出的问题
-        return "repair_equivalence"
-    if verify.get("status") == "failed" and verify.get("equivalent") is False:
-        # A 传入的 current_rtl 始终是已验证通过的最优版本，被判不等价的候选
-        # 并不会传进来；对正确的代码做“修复”只会越改越错。换一种策略重试。
-        for strategy in ("resource_share", "arithmetic_restructure",
-                         "area_simplify", "control_simplify"):
-            if strategy not in tried:
-                return strategy
-        return "area_simplify"
-    if verify.get("status") == "error" and verify.get("error_type") in (
-            "syntax_error", "missing_top", "interface_mismatch"):
-        return "repair_interface"
-    metrics = (performance or {}).get("metrics", {})
-    slack = metrics.get("slack", {}).get("candidate")
-    depth_change = metrics.get("logic_depth", {}).get("delta")
-    plans = plans or {}
-    timing_met = evaluate.get("timing_met") if performance is None else performance.get("timing_met")
-    if evaluate.get("status") == "success" and (
-            timing_met is False or (slack is not None and slack < 0)
-            or (slack is None and depth_change is not None and depth_change > 0)):
-        return next((s for s in ("pipeline_block_carry", "parallel_sign_control")
-                     if s in plans and s not in tried), "timing_restructure")
-    for strategy in plans:
-        if strategy not in tried:
-            return strategy
-    return next((s for s in ("area_simplify", "resource_share", "arithmetic_restructure", "control_simplify") if s not in tried),
-                "area_simplify")
+def digest(s):
+    return hashlib.sha256(re.sub(r"\s+", "", strip_comments(s)).encode()).hexdigest()
 
 
-def load_config(env_file):
-    config = {}
-    if env_file is not None and Path(env_file).is_file():
-        for line in Path(env_file).read_text(encoding="utf-8-sig").splitlines():
-            if line.strip() and not line.lstrip().startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                config[key.strip()] = value.strip().strip("\"'")
-    for key in ("LLM_BACKEND", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL",
-                "LLM_TIMEOUT_SECONDS", "LLM_MAX_TOKENS", "LLM_THINKING"):
-        if key in os.environ:
-            config[key] = os.environ[key]
-    return config
+def result(status, **kw):
+    return dict(status=status, candidate_path=None, strategy=None, error_type=None, error_log=None) | kw
 
 
-def compact_data(value, depth=0):
-    """Bound feedback/history only; never truncate RTL source silently."""
-    if depth > 5:
-        return "[nested data omitted]"
-    if isinstance(value, str):
-        return value if len(value) <= 1500 else value[:1500] + "...[truncated]"
-    if isinstance(value, list):
-        return [compact_data(v, depth + 1) for v in value[-6:]]
-    if isinstance(value, dict):
-        return {k: compact_data(v, depth + 1) for k, v in list(value.items())[:20]
-                if not re.search(r"key|token|secret|password|authorization", k, re.I)}
-    return value
+def _merge_usage(u1, u2):
+    if not isinstance(u1, dict) and not isinstance(u2, dict):
+        return {}
+    u1 = u1 if isinstance(u1, dict) else {}
+    u2 = u2 if isinstance(u2, dict) else {}
+    merged = {}
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        v1 = u1.get(key)
+        v2 = u2.get(key)
+        if isinstance(v1, int) or isinstance(v2, int):
+            merged[key] = (v1 if isinstance(v1, int) else 0) + (v2 if isinstance(v2, int) else 0)
+    return merged or dict(u2 or u1)
 
 
-def build_prompt(rtl, feedback, strategy, context=None, history=None, guidance=None,
-                 reference=None):
-    template = Path(__file__).with_name("prompts").joinpath("rtl_optimize.md").read_text(encoding="utf-8")
-    values = {"RTL_SOURCE": rtl, "FEEDBACK": json.dumps(compact_data(feedback), ensure_ascii=False),
-              "REFERENCE_RTL": reference or "（本轮不是修复轮，无参考版本）",
-              "CONTEXT": json.dumps(context or {}, ensure_ascii=False),
-              "GUIDANCE": json.dumps(compact_data(guidance or {}), ensure_ascii=False),
-              "HISTORY": json.dumps(compact_data(history or []), ensure_ascii=False),
-              "STRATEGY": strategy + ": " + STRATEGIES[strategy]}
-    return re.sub(r"\{\{(RTL_SOURCE|FEEDBACK|STRATEGY|CONTEXT|HISTORY|GUIDANCE|REFERENCE_RTL)\}\}",
-                  lambda match: values[match[1]], template)
-
-
-class NoRedirect(request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # Do not forward credentials to redirected endpoints.
-
-
-def call_model_with_retry(prompt, config, timeout, attempts=2, backoff=2.0):
-    """对超时、429、5xx 这类瞬时错误重试一次；其余 4xx 直接抛出。"""
-    last = None
-    for index in range(attempts):
-        try:
-            return call_model(prompt, config, timeout, return_metadata=True)
-        except error.HTTPError as exc:
-            last = exc
-            if exc.code not in (429, 500, 502, 503, 504) or index + 1 >= attempts:
-                raise
-        except (TimeoutError, socket.timeout) as exc:
-            last = exc
-            if index + 1 >= attempts:
-                raise
-        except error.URLError as exc:
-            last = exc
-            if not isinstance(exc.reason, (TimeoutError, socket.timeout)) or index + 1 >= attempts:
-                raise
-        if backoff > 0:
-            time.sleep(backoff)
-    raise last
-
-
-def call_model(prompt, config, timeout, *, return_metadata=False):
-    payload = {"model": config["LLM_MODEL"],
-                          "messages": [{"role": "user", "content": prompt}],
-                          "max_tokens": int(config.get("LLM_MAX_TOKENS", "2048")),
-                          "stream": False}
-    if config.get("LLM_THINKING"):
-        payload["thinking"] = {"type": config["LLM_THINKING"]}
-    payload = json.dumps(payload).encode("utf-8")
-    req = request.Request(config["LLM_BASE_URL"].rstrip("/") + "/chat/completions",
-                          data=payload, headers={"Content-Type": "application/json",
-                          "Authorization": "Bearer " + config["LLM_API_KEY"]})
-    with request.build_opener(NoRedirect).open(req, timeout=timeout) as response:
-        body = json.load(response)
-    content = body["choices"][0]["message"]["content"]
-    if content is None:
-        content = ""
-    if not isinstance(content, str):
-        raise ValueError("Unexpected response structure")
-    if return_metadata:
-        usage = body.get("usage") or {}
-        if not isinstance(usage, dict):
-            raise ValueError("Unexpected usage structure")
-        usage = {k: v for k, v in usage.items() if k in (
-            "prompt_tokens", "completion_tokens", "total_tokens",
-            "prompt_cache_hit_tokens", "prompt_cache_miss_tokens") and isinstance(v, int)}
-        return {"content": content, "usage": usage, "model": body.get("model"),
-                "finish_reason": body["choices"][0].get("finish_reason")}
-    return content
-
-
-def extract_rtl(output):
-    blocks = re.findall(r"^\s*```(verilog|systemverilog)\s*\n(.*?)^\s*```\s*$",
-                        output, re.MULTILINE | re.DOTALL | re.IGNORECASE)
-    if not blocks and output.lstrip().startswith("module"):
-        # 兜底：模型直接输出裸 Verilog，没有代码块围栏
-        blocks = [("verilog", output.strip())]
-    if len(blocks) != 1:
-        return None
-    rtl = blocks[0][1].strip()
-    # Only a structural extraction guard, deliberately not a Verilog validator.
-    clean = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', "", rtl, flags=re.DOTALL)
-    tokens = re.findall(r"\b(module|endmodule)\b", clean)
-    if not tokens or len(tokens) % 2 or tokens != ["module", "endmodule"] * (len(tokens) // 2):
-        return None
-    return rtl + "\n", ".sv" if blocks[0][0].lower() == "systemverilog" else ".v"
-
-
-def extract_candidate(output, source, suffix):
-    """Apply one or more uniquely anchored edits, or accept a complete RTL block."""
-    blocks = re.findall(r"```json\s*\n(.*?)\n\s*```", output, re.DOTALL)
-    if not blocks:
-        text = output.strip()
-        if text.startswith("{"):
-            # 模型经常直接吐裸 JSON，没有代码块围栏
-            blocks = [text]
-        else:
-            return extract_rtl(output)
-    edits = []
-    for payload in blocks:
-        try:
-            edit = json.loads(payload)
-        except ValueError:
-            return None
-        if not isinstance(edit, dict) or set(edit) != {"old", "new"}:
-            return None
-        edits.append(edit)
-    code = source
-    for edit in edits:
-        old, new = edit["old"], edit["new"]
-        if (not isinstance(old, str) or not old.strip()
-                or not isinstance(new, str) or code.count(old) != 1):
-            return None
-        code = code.replace(old, new, 1)
-    language = "systemverilog" if suffix.lower() == ".sv" else "verilog"
-    return extract_rtl(f"```{language}\n{code}\n```")
-
-
-def source_hash(source):
-    # Text identity only: preserves comments and internal whitespace, not semantic equivalence.
-    normalized = "\n".join(line.rstrip() for line in source.splitlines()).strip()
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
-def rtl_fingerprint(source):
-    """Token identity ignoring comments/formatting, not semantic equivalence."""
-    pattern = r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\\[^\s]+|[A-Za-z_$][A-Za-z0-9_$]*|\d+\x27[sS]?[bBoOdDhH][0-9a-fA-FxXzZ?_]+|\x27[01xXzZ]|\d+(?:\.\d+)?|===|!==|>>>|<<<|==|!=|<=|>=|<<|>>|&&|\|\||\*\*|~\^|\^~|~&|~\||\+:|-:|[^\s]'
-    tokens = [m.group() for m in re.finditer(pattern, source)
-              if not m.group().startswith(("//", "/*"))]
-    return hashlib.sha256(json.dumps(tokens).encode("utf-8")).hexdigest()
-
-
-def optimize(current_rtl, feedback=None, *, output_dir="runs/optimization", env_file=".env",
-             backend=None, context=None, history_path=None):
-    """Return the agreed JSON-compatible result; keyword options are for standalone use."""
-    started = time.monotonic()
-    run_dir = None
-    history_file = None
-    input_info = {}
-    result = dict(status="error", candidate_path=None, strategy=None,
-                  error_type=None, error_log=None, is_mock=False,
-                  feedback_is_mock=False, is_duplicate=False, duplicate_of=None,
-                  candidate_hash=None, candidate_fingerprint=None, usage={}, elapsed_seconds=0,
-                  run_id=uuid4().hex, record_path=None, prompt_path=None, model=None)
-
-    def finish():
-        result["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        if run_dir is not None:
-            try:
-                result["record_path"] = str(run_dir / "record.json")
-                record = {**input_info, **result, "created_at": datetime.now(timezone.utc).isoformat(),
-                          "verification": "not_run", "evaluation": "not_run"}
-                (run_dir / "record.json").write_text(
-                    json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-                if history_file is not None:
-                    history_file.parent.mkdir(parents=True, exist_ok=True)
-                    with history_file.open("a", encoding="utf-8") as stream:
-                        stream.write(json.dumps(record, ensure_ascii=False) + "\n")
-            except OSError:
-                result.update(status="error", error_type="save_error",
-                              error_log="Cannot persist generation record/history.")
-        return result
-
-    def fail(kind, message, status="error"):
-        result.update(status=status, error_type=kind, error_log=message)
-        return finish()
-
-    try:
-        config = load_config(env_file)
-    except (OSError, UnicodeError):
-        return fail("config_error", "Cannot read local model configuration.")
-    mode = backend or config.get("LLM_BACKEND", "custom")
-    result["is_mock"] = mode == "mock"
-    result["model"] = "mock" if mode == "mock" else config.get("LLM_MODEL")
-    try:
-        feedback = {} if feedback is None else feedback
-        if not isinstance(feedback, dict):
-            raise ValueError()
-        for field in ("verify", "evaluate"):
-            if feedback.get(field) is not None and not isinstance(feedback[field], dict):
-                raise ValueError()
-        if not isinstance(feedback.get("tried_strategies", []), list):
-            raise ValueError()
-        if any(not isinstance(s, str) for s in feedback.get("tried_strategies", [])):
-            raise ValueError()
-        context = {} if context is None else context
-        if not isinstance(context, dict) or len(json.dumps(context, allow_nan=False)) > 8000:
-            raise ValueError()
-        # Strictly bound supplied feedback, then compact log/history portions in prompts.
-        if len(json.dumps(feedback, allow_nan=False)) > 64000:
-            raise ValueError()
-        result["feedback_is_mock"] = any(item.get("is_mock") is True for item in
-                                         (feedback, feedback.get("verify") or {}, feedback.get("evaluate") or {}))
-        rtl = Path(current_rtl).read_text(encoding="utf-8-sig")
-        if not rtl.strip() or len(rtl) > 64000:
-            raise ValueError()
-        scope = str(context.get("design_id") or Path(current_rtl).resolve())
-        context_hash = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
-        history = []
-        if history_path is not None:
-            history_file = Path(history_path).resolve()
-            if history_file.is_file():
-                with history_file.open(encoding="utf-8") as stream:
-                    for line in stream:
-                        item = json.loads(line)
-                        if not isinstance(item, dict):
-                            raise ValueError()
-                        if item.get("status") == "success" and (
-                                item.get("strategy") not in STRATEGIES or
-                                not isinstance(item.get("run_id"), str)):
-                            raise ValueError()
-                        if (item.get("scope") == scope and item.get("context_hash") == context_hash
-                                and item.get("is_mock") == result["is_mock"]):
-                            history.append(item)
-        tried = list(dict.fromkeys(feedback.get("tried_strategies", []) +
-                                  [h["strategy"] for h in history if h.get("status") == "success"]))
-        combined_feedback = {**feedback, "tried_strategies": tried}
-        plans = opportunities(rtl)
-        performance = performance_summary(feedback, context)
-        result["strategy"] = select_strategy(combined_feedback, plans, performance)
-        guidance = {"target": plans.get(result["strategy"]), "performance": performance,
-                    "feedback_candidate_id": feedback.get("candidate_id"),
-                    "feedback_is_mock": result["feedback_is_mock"]}
-        recent = [{k: h.get(k) for k in ("run_id", "strategy", "status", "candidate_hash", "is_duplicate", "feedback_is_mock")}
-                  for h in history[-6:]]
-        reference = combined_feedback.pop("reference_rtl", "")
-        if not isinstance(reference, str):
-            reference = ""
-        prompt = build_prompt(rtl, combined_feedback, result["strategy"], context,
-                              recent, guidance, reference=reference)
-        input_info = {"scope": scope, "context_hash": context_hash, "source_path": str(Path(current_rtl).resolve()),
-                      "source_hash": source_hash(rtl), "context": context,
-                      "guidance": compact_data(guidance), "feedback": compact_data(combined_feedback)}
-    except (OSError, UnicodeError, ValueError, TypeError):
-        return fail("input_error", "Check RTL (1..64000 characters), context/feedback JSON and history file.")
-    try:
-        run_dir = Path(output_dir).resolve() / result["run_id"]
-        run_dir.mkdir(parents=True, exist_ok=False)
-        result["prompt_path"] = str(run_dir / "prompt.md")
-        (run_dir / "prompt.md").write_text(prompt, encoding="utf-8")
-    except OSError:
-        run_dir = None
-        return fail("save_error", "Cannot create generation output directory.")
-    if mode == "mock":
-        language = "systemverilog" if Path(current_rtl).suffix.lower() == ".sv" else "verilog"
-        output = f"```{language}\n{rtl}\n```"
-    elif mode == "custom":
-        try:
-            if not all(config.get(k, "").strip() for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY")):
-                raise ValueError()
-            url = parse.urlsplit(config["LLM_BASE_URL"])
-            if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
-                raise ValueError()
-            timeout = float(config.get("LLM_TIMEOUT_SECONDS", "60"))
-            if not math.isfinite(timeout) or timeout <= 0:
-                raise ValueError()
-            max_tokens = int(config.get("LLM_MAX_TOKENS", "2048"))
-            thinking = (config.get("LLM_THINKING") or "disabled").strip().lower()
-            if not 64 <= max_tokens <= 8192 or thinking not in ("enabled", "disabled"):
-                raise ValueError()
-        except ValueError:
-            return fail("config_error", "Set an HTTPS API base URL, model, API key and positive finite timeout.")
-        try:
-            response = call_model_with_retry(prompt, config, timeout)
-            if isinstance(response, dict):
-                output = response["content"]
-                result["usage"] = response["usage"]
-                result["model_returned"] = response.get("model")
-                if response.get("finish_reason") == "length":
-                    return fail("output_truncated", "Token limit reached; candidate was not accepted.", "failed")
+def _summarize_counterexample(ver):
+    """Translate verifier counterexample log into a focused mismatch diagnosis for repair."""
+    if not isinstance(ver, dict) or ver.get("equivalent") is not False:
+        return ""
+    log = str(ver.get("error_log") or "")
+    if not log:
+        return ""
+    step_m = re.search(r"\(step\s+(\d+)\)", log)
+    step_str = f" at formal step {step_m.group(1)}" if step_m else ""
+    gate_vals = dict(re.findall(r"\bgate_([A-Za-z_]\w*)=([^,\s]+)", log))
+    gold_vals = dict(re.findall(r"\bgold_([A-Za-z_]\w*)=([^,\s]+)", log))
+    in_vals = dict(re.findall(r"\bin_([A-Za-z_]\w*)=([^,\s]+)", log))
+    diffs = []
+    matches = []
+    for sig in sorted(set(gate_vals) | set(gold_vals)):
+        gv = gate_vals.get(sig)
+        ov = gold_vals.get(sig)
+        if gv is not None and ov is not None:
+            if gv != ov:
+                diffs.append(f"{sig} (candidate={gv} vs golden={ov})")
             else:
-                output = response  # Supports a string-returning injected test double.
-        except (TimeoutError, socket.timeout):
-            return fail("api_timeout", "Model request timed out.", "timeout")
-        except error.HTTPError as exc:
-            return fail("api_error", f"Model HTTP request failed (status {exc.code}).")
-        except error.URLError as exc:
-            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-                return fail("api_timeout", "Model request timed out.", "timeout")
-            return fail("api_error", "Model connection failed.")
-        except (OSError, ValueError, KeyError, IndexError, TypeError):
-            return fail("api_error", "Model request failed or response envelope was invalid.")
+                matches.append(f"{sig}={ov}")
+    if not diffs:
+        return ""
+    parts = [f"Counterexample diagnosis{step_str}: Mismatched outputs: {', '.join(diffs)}."]
+    if matches:
+        parts.append(f"Matching outputs: {', '.join(matches[:6])}.")
+    if in_vals:
+        in_str = ", ".join(f"{k}={v}" for k, v in sorted(in_vals.items())[:10])
+        parts.append(f"Stimulus inputs: {in_str}.")
+    parts.append("Fix the exact root cause of the mismatched output(s) while preserving all semantic contracts.")
+    return "\n" + " ".join(parts)
+
+
+def build_prompt(source, profile, rule, feedback, mode):
+    recent = feedback.get("history", [])[-8:]
+    compact = [
+        {k: r.get(k) for k in ("strategy_id", "status", "gain", "equivalent", "area", "delay", "timing_met", "is_duplicate", "error_type")}
+        for r in recent
+    ]
+    last = feedback.get("last") or {}
+    ver = last.get("verify") or feedback.get("verify") or {}
+    ev = last.get("evaluate") or feedback.get("evaluate") or {}
+    last_eval = {
+        k: ev.get(k)
+        for k in ("status", "area", "area_unit", "delay", "delay_unit", "delay_ltp", "critical_path", "timing_met", "seq_area_ratio")
+        if k in ev
+    }
+    if isinstance(ev.get("cell_area"), dict) and ev["cell_area"]:
+        last_eval["cell_area"] = dict(list(ev["cell_area"].items())[:10])
+    info = {
+        "baseline": feedback.get("baseline"),
+        "last_verify": {k: ver.get(k) for k in ("status", "equivalent", "error_type")},
+        "error_excerpt": str(ver.get("error_log") or ev.get("error_log") or "")[-1600:],
+        "last_evaluate": last_eval,
+        "history": compact,
+        "delay_limit": feedback.get("delay_limit"),
+    }
+    register_guidance = ""
+    if "register" in (profile.get("tags") or []):
+        register_guidance = (
+            "\nRegister/Pipeline guidance: You MAY add, remove, narrow, merge, or retime internal registers "
+            "(e.g., precompute partial sums before delay register chains, remove unused registers, compress state widths) "
+            "as long as external cycle-by-cycle I/O latency, reset behavior, and every observable output cycle match 100%; "
+            "the formal verifier proves I/O equivalence across internal register changes."
+        )
+    timing_guidance = ""
+    if mode == "timing_repair":
+        timing_guidance = (
+            "\nTiming repair instruction: The current RTL achieved lower area but exceeded delay_limit (or degraded delay). "
+            "Restructure the critical path (balanced tree, segmented carry/borrow, parallel decode, or internal retiming) "
+            "to bring delay under delay_limit while preserving the area reduction as much as possible."
+        )
+    anti_dup = ""
+    if compact:
+        tried_summary = ", ".join(
+            f"{r.get('strategy_id') or '?'}:{r.get('status')}(eq={r.get('equivalent')},area={r.get('area')},delay={r.get('delay')},dup={r.get('is_duplicate')})"
+            for r in compact
+        )
+        anti_dup = (
+            f"\nPreviously tried attempts in this run: [{tried_summary}]. "
+            "Do NOT repeat any previously generated RTL or minor cosmetic/comment/variable-renaming edits; "
+            "produce a genuinely distinct structural transformation."
+        )
+    hints = profile.get("structural_hints") or []
+    hints_section = ""
+    if hints:
+        hints_section = "\nStructural opportunities:\n" + "\n".join(f"- {h}" for h in hints)
+    contracts = profile.get("semantic_contracts") or []
+    contracts_section = ""
+    if contracts:
+        contracts_section = (
+            "\nCRITICAL SEMANTIC CONTRACTS (NEVER VIOLATE):\n"
+            + "\n".join(f"- {c}" for c in contracts)
+        )
+    cex_section = _summarize_counterexample(ver)
+    cp_info = last_eval.get("critical_path")
+    if not cp_info and isinstance(feedback.get("baseline"), dict):
+        cp_info = feedback["baseline"].get("critical_path")
+    cp_section = ""
+    if isinstance(cp_info, dict) and (cp_info.get("start") or cp_info.get("end")):
+        cp_section = (
+            f"\nCritical path bottleneck: start={cp_info.get('start')} -> end={cp_info.get('end')} "
+            f"(length={cp_info.get('length')}, delay_ltp={last_eval.get('delay_ltp')}). "
+            "Shortening this path directly boosts the 0.3 * delay_reduction term."
+        )
+    plateau_section = ""
+    if feedback.get("metric_plateau"):
+        plateau_section = (
+            "\nNETLIST PLATEAU DETECTED: Recent distinct edits synthesized to the EXACT same (area, delay) netlist. "
+            "Do NOT do superficial syntax cleanup; apply a genuinely different architectural restructuring."
+        )
+    reasoner_hint = ""
+    if feedback.get("use_reasoner"):
+        reasoner_hint = (
+            "\nKeep reasoning brief and direct (do not simulate long trace tables). "
+            "Output a concise JSON object with keys strategy, semantic_risks, rtl (complete module)."
+        )
+    prompt = (
+        f"Optimize composite hardware score: 0.5 * area_reduction + 0.3 * delay_reduction while keeping delay <= delay_limit. Mode: {mode}.\n"
+        "Preserve all top-level ports (order, names, widths, signedness), parameters/defaults, "
+        "exact arithmetic and undefined behavior, reset/clock/enable, every observable cycle, "
+        "handshake and external latency. Never modify tests, evaluation scripts, constraints or golden RTL; "
+        "no undocumented assumptions, blackboxes, synthesis-only tricks or simulation tasks. "
+        "Do not infer functionality from module names. Use self-contained synthesizable Verilog/SystemVerilog.\n"
+        f"Circuit profile: {json.dumps(profile, ensure_ascii=False)}\n"
+        f"Primary expert strategy: {rule[0]} {rule[1]}: {rule[3]}\n"
+        f"Alternative directions: {feedback.get('direction', 'optimize composite area+delay score; explore distinct architecture')}\n"
+        f"Evaluation feedback: {json.dumps(info, ensure_ascii=False, default=str)}"
+        f"{contracts_section}"
+        f"{hints_section}"
+        f"{cp_section}"
+        f"{cex_section}"
+        f"{register_guidance}"
+        f"{timing_guidance}"
+        f"{plateau_section}"
+        f"{anti_dup}"
+        f"{reasoner_hint}\n"
+        "If repair, correct specific failure without changing contract. "
+        "Return JSON object with keys strategy, semantic_risks, rtl (complete source). No markdown.\n"
+        f"RTL:\n{source}"
+    )
+    reference_rtl = feedback.get("reference_rtl")
+    if mode in ("repair", "timing_repair") and isinstance(reference_rtl, str) and reference_rtl.strip():
+        prompt += f"\n\nVerified reference RTL:\n{reference_rtl.strip()}"
+    return prompt
+
+
+class Optimizer:
+    def __init__(self, outdir="runs/d_candidates", yosys="yosys", client=None, enable_llm=True):
+        self.outdir = Path(outdir).resolve()
+        self.yosys = yosys
+        self.client = llm_generate if client is None else client
+        self.enable_llm = enable_llm
+        self.seen = set()
+        self.seen_ids = {}
+        self.attempts = {}
+        self.rule_attempts = {}
+        self.analysis_cache = {}
+
+    def profile(self, path, top):
+        key = (str(Path(path).resolve()), hashlib.sha256(Path(path).read_bytes()).hexdigest(), top)
+        if key not in self.analysis_cache:
+            self.analysis_cache[key] = analyze(path, top, self.yosys)
+        return self.analysis_cache[key]
+
+    def _rank_rules(self, p, history, scope, mode, seq_ratio):
+        tags = set(p.get("tags") or [])
+        ff_bits = p.get("ff_bits") or 0
+        seq_heavy = (isinstance(seq_ratio, (int, float)) and seq_ratio >= 0.35) or ("pipeline" in tags)
+
+        def priority(r):
+            rid, _name, rtags, _desc = r
+            matches = len(set(rtags) & tags)
+            rec = [h for h in history if h.get("strategy_id") == rid]
+            measured = [h["gain"] for h in rec if isinstance(h.get("gain"), (float, int))]
+            learned = sum(measured) / len(measured) if measured else 0.0
+            fail_or_dup = sum(
+                (h.get("equivalent") is False or bool(h.get("is_duplicate")) or h.get("status") == "failed")
+                for h in rec
+            )
+            score = (
+                2.0 * matches
+                + 2.0 * learned
+                - 4.0 * self.rule_attempts.get((scope, rid), 0)
+                - 1.5 * fail_or_dup
+            )
+            if seq_heavy and rid in _REGISTER_RULES:
+                score += 2.5
+            if "pipeline" in tags and ff_bits >= 64 and rid in _PIPELINE_CORE_RULES:
+                score += 2.0
+            if mode == "timing_repair" and rid in _TIMING_REPAIR_RULES:
+                score += 3.5
+            return score
+
+        return sorted(RULES, key=priority, reverse=True)
+
+    def optimize(self, current_rtl, feedback=None):
+        fb = feedback or {}
+        start = time.monotonic()
+        usage = {}
+        rid = None
+        try:
+            path = Path(current_rtl).resolve()
+            src = path.read_text(encoding="utf-8")
+            top = fb.get("top")
+            p = self.profile(path, top)
+            top = p["top"]
+            scope = str(fb.get("run_id") or fb.get("golden_rtl") or path)
+            parent = digest(src)
+            if p["netlist_status"] == "error":
+                return result("error", error_type="parent_analysis_error", error_log=p.get("error"))
+            self.seen.add((scope, parent))
+            self.seen_ids.setdefault((scope, parent), "parent")
+
+            history = fb.get("history", [])
+            last = fb.get("last") or {}
+            ver = last.get("verify") or fb.get("verify") or {}
+            ev = last.get("evaluate") or fb.get("evaluate") or {}
+            base = fb.get("baseline") or {}
+            seq_ratio = ev.get("seq_area_ratio")
+            if seq_ratio is None and isinstance(base, dict):
+                seq_ratio = base.get("seq_area_ratio")
+
+            mode = "refine" if history else "explore"
+            if fb.get("timing_repair") or ev.get("timing_met") is False:
+                mode = "timing_repair"
+            if "repair" in fb:
+                if fb["repair"]:
+                    mode = "repair"
+            elif ver.get("equivalent") is False:
+                mode = "repair"
+
+            options = [] if fb.get("variant") == "fixed" or mode in ("repair", "timing_repair") else list(rules_generate(src))
+            candidate = None
+            strategy = None
+            source = "rule"
+            for rule_id, name, code in options:
+                if (scope, digest(code)) not in self.seen:
+                    rid, strategy, candidate = rule_id, name, code
+                    break
+
+            if candidate is None:
+                if not self.enable_llm:
+                    return result("failed", error_type="no_rule_candidate", error_log="No unused deterministic transform.")
+
+                ranked = self._rank_rules(p, history, scope, mode, seq_ratio)
+                rule = ranked[0]
+                rid = rule[0]
+                self.attempts[(scope, parent, rid)] = self.attempts.get((scope, parent, rid), 0) + 1
+                self.rule_attempts[(scope, rid)] = self.rule_attempts.get((scope, rid), 0) + 1
+                if fb.get("variant") == "fixed":
+                    rule = ["fixed", "generic", [], "Improve area and delay without changing functionality."]
+                    rid = "fixed"
+                prompt = (
+                    build_prompt(src, p, rule, fb, mode)
+                    if fb.get("variant") != "fixed"
+                    else "Return JSON with complete equivalent rtl, optimize synthesized area without increasing delay, preserve ports and cycles. RTL:\n"
+                    + src
+                )
+                max_tokens = int(fb.get("max_output_tokens", os.getenv("LLM_MAX_TOKENS", "4096")))
+                timeout = int(float(fb.get("timeout", os.getenv("LLM_TIMEOUT_SECONDS", "90"))))
+                temp = float(fb.get("temperature", 0.5))
+                if fb.get("metric_plateau"):
+                    temp = min(0.8, temp + 0.2)
+                client_kwargs = {"max_tokens": max_tokens, "temperature": temp, "timeout": timeout}
+                model_used = os.getenv("DEEPSEEK_MODEL") or os.getenv("LLM_MODEL")
+                if fb.get("use_reasoner"):
+                    reasoner_model = os.getenv("LLM_REASONER_MODEL", "deepseek-reasoner")
+                    reasoner_cap = int(os.getenv("LLM_REASONER_MAX_TOKENS", "16384"))
+                    client_kwargs["model"] = reasoner_model
+                    client_kwargs["max_tokens"] = min(max(max_tokens, 8192), max(8192, reasoner_cap))
+                    client_kwargs["timeout"] = max(timeout, 180)
+                    model_used = reasoner_model
+                obj, usage = self.client(prompt, **client_kwargs)
+                candidate = obj["rtl"].strip()
+                strategy = str(obj.get("strategy") or rule[1])[:300]
+                source = "llm"
+
+                # Duplicate recovery: retry once with the next highest-ranked rule before giving up.
+                if (scope, digest(candidate)) in self.seen and fb.get("variant") != "fixed" and len(ranked) > 1:
+                    retry_rule = ranked[1]
+                    retry_rid = retry_rule[0]
+                    self.attempts[(scope, parent, retry_rid)] = self.attempts.get((scope, parent, retry_rid), 0) + 1
+                    self.rule_attempts[(scope, retry_rid)] = self.rule_attempts.get((scope, retry_rid), 0) + 1
+                    retry_prompt = (
+                        build_prompt(src, p, retry_rule, fb, mode)
+                        + "\nCRITICAL: Previous attempt produced duplicate RTL; apply a genuinely different structural transformation."
+                    )
+                    retry_kwargs = dict(client_kwargs)
+                    retry_kwargs["temperature"] = min(0.85, temp + 0.25)
+                    try:
+                        obj2, usage2 = self.client(retry_prompt, **retry_kwargs)
+                        usage = _merge_usage(usage, usage2)
+                        rid = retry_rid
+                        candidate = obj2["rtl"].strip()
+                        strategy = str(obj2.get("strategy") or retry_rule[1])[:300]
+                    except LLMError as e2:
+                        usage = _merge_usage(usage, getattr(e2, "usage", None))
+
+            h = digest(candidate)
+            meta = dict(
+                strategy=strategy,
+                strategy_id=rid,
+                source=source,
+                parent_hash=parent,
+                candidate_hash=h,
+                usage=usage,
+                generation_time=round(time.monotonic() - start, 3),
+                verification_status="not_run",
+                model_used=model_used if source == "llm" else None,
+            )
+            if (scope, h) in self.seen:
+                return result(
+                    "failed",
+                    error_type="duplicate",
+                    error_log="Repeated RTL",
+                    is_mock=False,
+                    is_duplicate=True,
+                    duplicate_of=self.seen_ids.get((scope, h), "history"),
+                    **meta,
+                )
+            self.seen.add((scope, h))
+
+            # Reject non-synthesizable / external dependencies; Yosys and B are final gates.
+            if not re.search(r"\bmodule\b", candidate) or re.search(
+                r"`include\b|\$(?:system|fopen|readmem[hb]|finish|stop|display)\b|\b(?:blackbox|whitebox)\b",
+                strip_comments(candidate),
+                re.I,
+            ):
+                return result("failed", error_type="unsafe_or_incomplete_rtl", is_mock=False, is_duplicate=False, **meta)
+
+            folder = self.outdir / uuid.uuid4().hex
+            folder.mkdir(parents=True)
+            dest = folder / "candidate.v"
+            dest.write_text(candidate + "\n", encoding="utf-8")
+            cp = self.profile(dest, top)
+            if cp["netlist_status"] == "error":
+                return result(
+                    "failed",
+                    error_type="syntax_or_elaboration",
+                    error_log=cp.get("error"),
+                    is_mock=False,
+                    is_duplicate=False,
+                    **meta,
+                )
+            if p["ports"] is not None and (
+                p["ports"] != cp["ports"] or p.get("port_order") != cp.get("port_order") or p["parameters"] != cp["parameters"]
+            ):
+                return result("failed", error_type="interface_mismatch", is_mock=False, is_duplicate=False, **meta)
+
+            self.seen_ids[(scope, h)] = folder.name
+            out = result(
+                "success",
+                candidate_path=str(dest),
+                precheck=cp["netlist_status"],
+                candidate_id=folder.name,
+                run_id=folder.name,
+                is_mock=False,
+                is_duplicate=False,
+                duplicate_of=None,
+                **meta,
+            )
+            (folder / "generation.json").write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+            return out
+        except LLMError as e:
+            return result(
+                "timeout" if e.kind == "api_timeout" else "error",
+                strategy_id=rid,
+                error_type=e.kind,
+                error_log=str(e),
+                usage=getattr(e, "usage", usage) or usage,
+                generation_time=round(time.monotonic() - start, 3),
+                is_mock=False,
+                is_duplicate=False,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            return result(
+                "error",
+                error_type="generation_error",
+                error_log=str(e),
+                usage=usage,
+                strategy_id=rid,
+                is_mock=False,
+                is_duplicate=False,
+            )
+
+    def optimize_batch(self, current_rtl, feedback=None, max_candidates=3):
+        return [self.optimize(current_rtl, feedback) for _ in range(max_candidates)]
+
+
+_default = None
+_optimizers = {}
+
+
+def _load_default_envs():
+    repo_root = Path(__file__).resolve().parents[2]
+    d_env = os.getenv("D_ENV_FILE")
+    if d_env:
+        load_env(d_env)
+    for name in (".env", ".env.d", "tools.env"):
+        load_env(repo_root / name)
+
+
+def _compute_gain(baseline, ev):
+    if not isinstance(baseline, dict) or not isinstance(ev, dict) or ev.get("status") != "success":
+        return None
+    b_area = baseline.get("area")
+    b_delay = baseline.get("delay")
+    c_area = ev.get("area")
+    c_delay = ev.get("delay")
+    if not (isinstance(b_area, (int, float)) and b_area > 0 and isinstance(c_area, (int, float))):
+        return None
+    if not (isinstance(b_delay, (int, float)) and isinstance(c_delay, (int, float))):
+        return None
+    delay_gain = ((b_delay - c_delay) / float(b_delay)) if b_delay > 0 else 0.0
+    return round(0.5 * (1.0 - c_area / b_area) + 0.3 * delay_gain, 6)
+
+
+def _read_history(path):
+    p = Path(path)
+    if not p.is_file():
+        return []
+    entries = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                entries.append(obj)
+        except ValueError:
+            continue
+    return entries
+
+
+def _write_history(path, entries):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    text = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in entries)
+    p.write_text(text, encoding="utf-8")
+
+
+def _update_history_with_feedback(entries, fb):
+    cid = fb.get("candidate_id")
+    ver = fb.get("verify") or {}
+    ev = fb.get("evaluate") or {}
+    if not entries or (not ver and not ev):
+        return False
+    target = None
+    if cid:
+        for item in reversed(entries):
+            if item.get("candidate_id") == cid or item.get("run_id") == cid:
+                target = item
+                break
+    if target is None:
+        target = entries[-1]
+    if ver:
+        target["equivalent"] = ver.get("equivalent")
+        if ver.get("error_type"):
+            target["error_type"] = ver.get("error_type")
+    if ev:
+        target["area"] = ev.get("area")
+        target["delay"] = ev.get("delay")
+        target["timing_met"] = ev.get("timing_met")
+        if ev.get("error_type"):
+            target["error_type"] = ev.get("error_type")
+        gain_val = _compute_gain(fb.get("baseline"), ev)
+        if gain_val is not None:
+            target["gain"] = gain_val
+    return True
+
+
+def optimize(current_rtl, feedback=None, context=None, history_path=None, backend=None):
+    global _default
+    if backend == "mock":
+        started = time.monotonic()
+        outdir = (
+            Path(history_path).resolve().parent
+            if history_path
+            else Path(os.getenv("D_OUTDIR", "runs/d_candidates")).resolve()
+        )
+        folder = outdir / f"iter_mock_{uuid.uuid4().hex[:8]}"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / "candidate.v"
+        shutil.copyfile(current_rtl, dest)
+        return {
+            "status": "success",
+            "candidate_path": str(dest),
+            "strategy": "mock_copy_input",
+            "error_type": None,
+            "error_log": None,
+            "run_id": folder.name,
+            "candidate_id": folder.name,
+            "is_mock": True,
+            "feedback_is_mock": True,
+            "is_duplicate": False,
+            "duplicate_of": None,
+            "usage": None,
+            "generation_time": round(time.monotonic() - started, 3),
+            "verification_status": "not_run",
+        }
+
+    _load_default_envs()
+    yosys_bin = os.getenv("YOSYS_BIN") or "yosys"
+    if history_path is not None:
+        outdir = Path(history_path).resolve().parent
+        key = (str(outdir), yosys_bin)
+        opt = _optimizers.get(key)
+        if opt is None:
+            opt = Optimizer(outdir, yosys_bin)
+            _optimizers[key] = opt
     else:
-        return fail("config_error", "Supported backends: custom, mock.")
-    try:
-        (run_dir / "response.md").write_text(output, encoding="utf-8")
-    except OSError:
-        pass
-    if not output.strip():
-        return fail("empty_output", "Model returned empty content.", "failed")
-    extracted = extract_candidate(output, rtl, Path(current_rtl).suffix)
-    if extracted is None:
-        return fail("extraction_failed", "Expected complete RTL or a single uniquely anchored JSON edit.", "failed")
-    code, extension = extracted
-    names = re.findall(r"(?m)^\s*module\s+([A-Za-z_][A-Za-z0-9_$]*)", code)
-    repeated = sorted({name for name in names if names.count(name) > 1})
-    if repeated:
-        return fail("duplicate_module",
-                    "Candidate defines the same module more than once: " + ", ".join(repeated),
-                    "failed")
-    top = context.get("top")
-    if mode == "custom" and isinstance(top, str):
-        original = module_headers(rtl)
-        if top in original:
-            headers = module_headers(code)
-            if next(iter(headers), None) != top or rtl_fingerprint(headers[top]) != rtl_fingerprint(original[top]):
-                return fail("interface_changed", "Keep the selected top first and preserve its module header.", "failed")
-    try:
-        candidate = run_dir / ("candidate" + extension)
-        candidate.write_text(code, encoding="utf-8")
-    except OSError:
-        return fail("save_error", "Cannot save candidate in output directory.")
-    result.update(status="success", candidate_path=str(candidate))
-    result["candidate_hash"] = source_hash(code)
-    result["candidate_fingerprint"] = rtl_fingerprint(code)
-    if result["candidate_fingerprint"] == rtl_fingerprint(rtl):
-        result.update(is_duplicate=True, duplicate_of="current_input")
-    else:
-        match = next((h for h in reversed(history) if h.get("candidate_fingerprint") == result["candidate_fingerprint"]), None)
-        if match:
-            result.update(is_duplicate=True, duplicate_of=match["run_id"])
-    return finish()
+        if _default is None:
+            _default = Optimizer(os.getenv("D_OUTDIR", "runs/d_candidates"), yosys_bin)
+        opt = _default
+
+    fb = dict(feedback or {})
+    ctx = context or {}
+    if not fb.get("top") and ctx.get("top"):
+        fb["top"] = ctx["top"]
+    if not fb.get("run_id") and history_path is not None:
+        fb["run_id"] = str(Path(history_path).resolve().parent)
+    if "delay_limit" not in fb and isinstance(ctx.get("constraints"), dict) and "delay_limit" in ctx["constraints"]:
+        fb["delay_limit"] = ctx["constraints"]["delay_limit"]
+    if isinstance(fb.get("baseline"), dict) and "evaluate" in fb["baseline"]:
+        fb.setdefault("golden_rtl", fb["baseline"].get("rtl"))
+        fb["baseline"] = fb["baseline"].get("evaluate")
+
+    entries = None
+    if history_path is not None:
+        entries = _read_history(history_path)
+        if _update_history_with_feedback(entries, fb):
+            _write_history(history_path, entries)
+        fb.setdefault("history", entries)
+
+    out = opt.optimize(current_rtl, fb)
+
+    if history_path is not None:
+        entries = entries if entries is not None else []
+        entries.append(
+            {
+                "run_id": out.get("run_id") or out.get("candidate_id"),
+                "candidate_id": out.get("candidate_id"),
+                "strategy": out.get("strategy"),
+                "strategy_id": out.get("strategy_id"),
+                "status": out.get("status"),
+                "candidate_path": out.get("candidate_path"),
+                "candidate_hash": out.get("candidate_hash"),
+                "is_duplicate": bool(out.get("is_duplicate")),
+                "error_type": out.get("error_type"),
+                "equivalent": None,
+                "area": None,
+                "delay": None,
+                "timing_met": None,
+                "gain": None,
+            }
+        )
+        _write_history(history_path, entries)
+
+    return out
+
+
+def optimize_batch(current_rtl, feedback=None, max_candidates=3):
+    return [optimize(current_rtl, feedback) for _ in range(max_candidates)]

@@ -1,0 +1,11 @@
+test_mock_client_and_duplicates (test_d_optimizer.TestD.test_mock_client_and_duplicates) ... ok
+test_no_llm (test_d_optimizer.TestD.test_no_llm) ... ok
+test_rules (test_d_optimizer.TestD.test_rules) ... ok
+test_score (test_d_optimizer.TestD.test_score) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.005s
+
+OK
+
+Real tools: not installed in packaging environment; API not called.
