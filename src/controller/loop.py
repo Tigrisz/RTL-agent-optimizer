@@ -200,6 +200,7 @@ class Controller:
         # 连续被 B 判不等价 / 连续超延时的次数；分别用于限制定点修复轮数
         consecutive_verify_fail = 0
         consecutive_timing_repair = 0
+        delay_polish_done = False
         reasoner_calls = 0
         seen_metrics: set[tuple[float, float]] = set()
         if (baseline_eval and baseline_eval.get("status") == "success"
@@ -371,6 +372,7 @@ class Controller:
 
             repair = False
             timing_repair = False
+            delay_polish = False
             if decision == "accepted":
                 best_area = rec["area"]
                 if hw_score is not None:
@@ -387,6 +389,22 @@ class Controller:
                 if isinstance(rec["area"], (int, float)) and isinstance(rec["delay"], (int, float)):
                     seen_metrics.add((round(float(rec["area"]), 4),
                                       round(float(rec["delay"]), 4)))
+                # 二阶段延时打磨（Compound Optimization）：若已大幅降面积（>=8%）但延时降幅 <8% 且逻辑级数深（>=20），
+                # 触发 1 轮在保留当前最优面积基础上定向压缩关键路径延时（如 2-segment CSA / 4-bit CLA）。
+                b_area_v = (baseline_eval or {}).get("area")
+                b_delay_v = (baseline_eval or {}).get("delay")
+                c_ltp = ev.get("delay_ltp") if isinstance(ev, dict) else None
+                if (not delay_polish_done
+                        and isinstance(b_area_v, (int, float)) and b_area_v > 0
+                        and isinstance(b_delay_v, (int, float)) and b_delay_v > 0
+                        and isinstance(rec["area"], (int, float))
+                        and isinstance(rec["delay"], (int, float))
+                        and isinstance(c_ltp, int) and c_ltp >= 20):
+                    a_gain = (b_area_v - rec["area"]) / float(b_area_v)
+                    d_gain = (b_delay_v - rec["delay"]) / float(b_delay_v)
+                    if a_gain >= 0.08 and d_gain < 0.08:
+                        delay_polish = True
+                        delay_polish_done = True
             elif decision == "rejected_verify" and consecutive_verify_fail < (1 if best_hw_score >= 0.03 else 2):
                 # 定点修复：把被拒的候选当作下一轮输入，只针对反例修补。
                 consecutive_verify_fail += 1
@@ -441,6 +459,7 @@ class Controller:
                 res, ver, ev, state, tried,
                 repair=repair,
                 timing_repair=timing_repair,
+                delay_polish=delay_polish,
                 reference_rtl=reference_text,
                 metric_plateau=(same_metric_streak >= 1),
             )
@@ -517,12 +536,14 @@ class Controller:
     # ------------------------------------------------------------------
     @staticmethod
     def _feedback(res, ver, ev, state, tried, repair=False,
-                  timing_repair=False, reference_rtl="", metric_plateau=False):
+                  timing_repair=False, delay_polish=False,
+                  reference_rtl="", metric_plateau=False):
         missing = [name for name, value in (("verify", ver), ("evaluate", ev))
                    if value is None]
         payload = {
             "repair": repair,
             "timing_repair": timing_repair,
+            "delay_polish": bool(delay_polish),
             "metric_plateau": bool(metric_plateau),
             # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
             "is_mock": bool(res.get("is_mock")),

@@ -261,4 +261,38 @@ class TestControllerAdapter(unittest.TestCase):
         self.assertIn('FULL (candidate=0(0x0) vs golden=1(0x1))', diag)
         self.assertIn('EN=1(0x1)', diag)
 
+    def test_partial_bit_read_regs_and_delay_polish_mode(self):
+        from src.optimization.analyzer import analyze
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'div_seq.v'
+            p.write_text(
+                'module div_seq(input clk, input rst, input [7:0] a, b, output reg [7:0] y);\n'
+                '  reg [7:0] a_save, b_save;\n'
+                '  always @(posedge clk) begin\n'
+                '    if (rst) begin a_save <= 0; b_save <= 0; y <= 0; end\n'
+                '    else begin a_save <= a; b_save <= b; y <= (a_save[7] ^ b_save[7]) ? ~a : a; end\n'
+                '  end\n'
+                'endmodule\n',
+                encoding='utf-8',
+            )
+            prof = analyze(p, 'div_seq', yosys='__missing_yosys__')
+            hints = ' '.join(prof.get('structural_hints') or [])
+            self.assertIn('partial_bit_read_registers', hints)
+            self.assertIn('a_save[7]', hints)
+            self.assertIn('b_save[7]', hints)
+
+            captured = []
+
+            def fake(prompt, **kw):
+                captured.append(prompt)
+                return {'rtl': p.read_text().replace('~a : a', '(~a) : a'), 'strategy': 'csa'}, {'total_tokens': 20}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            res = o.optimize(p, {'top': 'div_seq', 'delay_polish': True})
+            self.assertEqual(res['status'], 'success')
+            self.assertIn('Mode: delay_polish', captured[0])
+            self.assertIn('COMPOUND DELAY POLISH INSTRUCTION', captured[0])
+            self.assertIn(res['strategy_id'], ('R09', 'R04', 'R07'))
+
 if __name__=='__main__': unittest.main()

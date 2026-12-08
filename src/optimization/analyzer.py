@@ -142,18 +142,56 @@ def _detect_semantic_contracts(s, tags, counts):
     return contracts
 
 
+def _detect_partial_bit_read_regs(s):
+    """Detect wide registers (width >= 4) whose only read references are single-bit indexes (e.g. x_save[7])."""
+    wide_regs = {}
+    for m in re.finditer(r"\breg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*([^;]+);", s):
+        hi, lo = int(m.group(1)), int(m.group(2))
+        if abs(hi - lo) + 1 < 4:
+            continue
+        for decl in m.group(3).split(","):
+            nm = re.match(r"\s*([A-Za-z_]\w*)\s*$", decl)
+            if nm and nm.group(1) not in _VERILOG_KEYWORDS:
+                wide_regs[nm.group(1)] = abs(hi - lo) + 1
+    narrow_candidates = []
+    for name in sorted(wide_regs):
+        # Skip if it's an output port (output reg)
+        if re.search(rf"\boutput\s+reg\b[^;]*\b{re.escape(name)}\b", s):
+            continue
+        # Find all occurrences not immediately followed by <= or = (i.e. RHS reads) and not in reg decl
+        reads = []
+        for rm in re.finditer(rf"\b{re.escape(name)}\b(\s*\[\s*[^\]]+\s*\])?", s):
+            # Ignore declaration line (`reg [...] name`)
+            before = s[max(0, rm.start() - 40):rm.start()]
+            if re.search(r"\breg\s*\[[^\]]+\]\s*(?:[A-Za-z_]\w*\s*,\s*)*$", before):
+                continue
+            after = s[rm.end():rm.end() + 12]
+            if re.match(r"\s*(?:<=|(?<![<>=!~])=(?!=))", after):
+                continue
+            reads.append((rm.group(1) or "").strip())
+        if reads and all(re.fullmatch(r"\[\s*\d+\s*\]", idx) for idx in reads):
+            uniq_bits = sorted(set(reads))
+            if len(uniq_bits) <= 2:
+                narrow_candidates.append(f"{name}{''.join(uniq_bits)}")
+    return narrow_candidates
+
+
 def _detect_structural_hints(s, tags, counts, ff_bits=0):
     """Detect general structural optimization patterns (never keyed on case names)."""
     hints = []
     if "pipeline" in tags and "add" in tags and (ff_bits >= 64 or len(re.findall(r"_ff\d*\b", s, re.I)) >= 4):
         hints.append(
             "operand_delay_chain: Multiple operand segments appear to be delayed across pipeline registers before addition; "
-            "precomputing widened (W+1) partial sums before the delay chain can cut flip-flop area ~30-50% while keeping cycle-exact latency and reset."
+            "precompute widened (W+1) partial sums before the delay chain to cut flip-flop area ~15-30% while keeping cycle-exact latency, enable, and reset "
+            "(keep each adder expression simple on the first pass; delay-polishing via Carry-Select can be applied in a follow-up pass)."
         )
     if "register" not in tags and (counts.get("add", 0) + counts.get("sub", 0)) >= 3 and counts.get("mux", 0) >= 3:
         hints.append(
-            "duplicated_branch_arith: Mutually exclusive branches repeat add/sub operations; "
-            "share a single controlled add/sub datapath and compute comparisons in parallel with arithmetic to cut area without hurting delay."
+            "duplicated_branch_arith: Mutually exclusive branches repeat add/sub operations. "
+            "(1) Deduplicate identical branch operations (e.g. a+b and b+a -> single shared mag_sum = a+b, and separate mag_diff = a-b). "
+            "WARNING: for wide (>=24-bit) add/sub, AVOID gating all operand bits with a single 1-bit sign-control net (sel ? ~b : b) as high fanout on sel inflates ABC stime delay +40-50%! "
+            "(2) If checking whether a wide sum equals zero ((a+b)[W-1:0] == 0), use Zero-Sum Anticipation (ZSA) WITHOUT carry propagation: "
+            "zsa = (a ^ b) ^ {(a[W-2:0] | b[W-2:0]), 1'b0}; sum_is_zero = ~(|zsa); — cuts critical path delay ~10-15% AND lowers area!"
         )
     if counts.get("compare", 0) >= 4 and counts.get("sub", 0) >= 4:
         hints.append(
@@ -161,11 +199,9 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
             "NEVER serialize a wide OR-reduction (|diff) after subtraction (inflates delay +45%). "
             "Best delay+area pattern for repeated strict (cand > B) & truncated (cand - B) chains: "
             "(1) Precompute invariant nb = ~B and negB = nb + 1 ONCE outside the chain; "
-            "(2) When a (W+1)-bit value {msb, low[W-1:0]} is compared to W-bit unsigned B and the difference is truncated to W bits, "
-            "reduce both comparator and subtractor to W bits in PARALLEL: "
+            "(2) For each (W+1)-bit {msb, low[W-1:0]} vs W-bit unsigned B stage, reduce both comparator and subtractor to W bits in PARALLEL: "
             "gt = msb | (({1'b0, low} + {1'b0, nb})[W]) (1's-complement carry gives exact strict low > B!) "
-            "and diff = low + negB (WARNING: low + ~B = low - B - 1, NEVER use it directly as diff without +1!), "
-            "then select rem = gt ? diff : low; "
+            "and diff = low + negB (WARNING: low + ~B = low - B - 1, NEVER use it directly as diff without +1!), then select rem = gt ? diff : low; "
             "(3) Remove dead signals and redundant width extensions."
         )
     if "memory" in tags or re.search(r"\d+'[bh]x\b", s, re.I):
@@ -181,6 +217,13 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
             "late_conditional_increment: Combinational module combines case-decoded control logic with addition (e.g. wide_vec + flag). "
             "Precompute inc = wide_vec + 1'b1 in parallel with decoding the 1-bit control flag, then select (flag ? inc : wide_vec) with a final 2:1 MUX "
             "(and use parallel one-hot/decoded flag equations) to keep late control signals off the carry chain — cuts delay ~20-30% with equal or lower area."
+        )
+    narrow_regs = _detect_partial_bit_read_regs(s)
+    if "register" in tags and narrow_regs:
+        hints.append(
+            f"partial_bit_read_registers: Wide register(s) [{', '.join(narrow_regs)}] are only read at 1-2 specific bit positions; "
+            "make clean, low-risk incremental changes: compress them to 1-bit sign/flag FFs and replace conditional two's-complement negations with XOR+carry ((x ^ {W{en}}) + en) "
+            "while keeping existing counter timing, shift-register semantics, and any partial-reset registers intact (do NOT change iteration counts or turn registered operands into unlatched combinational logic)."
         )
     return hints
 

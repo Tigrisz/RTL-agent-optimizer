@@ -113,6 +113,13 @@ def build_prompt(source, profile, rule, feedback, mode):
             "Restructure the critical path (balanced tree, segmented carry/borrow, parallel decode, or internal retiming) "
             "to bring delay under delay_limit while preserving the area reduction as much as possible."
         )
+    elif mode == "delay_polish":
+        timing_guidance = (
+            "\nCOMPOUND DELAY POLISH INSTRUCTION: The current RTL ALREADY achieved strong area/FF reduction, while critical-path delay barely improved. "
+            "KEEP all existing area/FF optimizations in the current RTL intact! On top of them, accelerate the critical-path adder/subtractor(s): "
+            "(a) if FF-dominated (seq_area_ratio >= 0.45) with W>=12-bit adders/incrementers, rewrite them as 2-segment (W/2 + W/2) Carry-Select (compute lo, hi0, hi1 in parallel and mux on lo carry-out) — cuts delay ~20-25% for <3% area; "
+            "(b) if combinational multi-stage 8-bit compare-subtract, rewrite each 8-bit add as a compact 2-group (4+4) Carry-Lookahead function (P0=&p[3:0], G0=..., c4=G0) — cuts delay ~8-10% with near-zero area cost."
+        )
     anti_dup = ""
     if compact:
         tried_summary = ", ".join(
@@ -233,6 +240,8 @@ class Optimizer:
                 score += 2.0
             if mode == "timing_repair" and rid in _TIMING_REPAIR_RULES:
                 score += 3.5
+            if mode == "delay_polish" and rid in ("R09", "R04", "R07"):
+                score += 5.0
             return score
 
         return sorted(RULES, key=priority, reverse=True)
@@ -265,6 +274,8 @@ class Optimizer:
                 seq_ratio = base.get("seq_area_ratio")
 
             mode = "refine" if history else "explore"
+            if fb.get("delay_polish"):
+                mode = "delay_polish"
             if fb.get("timing_repair") or ev.get("timing_met") is False:
                 mode = "timing_repair"
             if "repair" in fb:
@@ -273,7 +284,7 @@ class Optimizer:
             elif ver.get("equivalent") is False:
                 mode = "repair"
 
-            options = [] if fb.get("variant") == "fixed" or mode in ("repair", "timing_repair") else list(rules_generate(src))
+            options = [] if fb.get("variant") == "fixed" or mode in ("repair", "timing_repair", "delay_polish") else list(rules_generate(src))
             candidate = None
             strategy = None
             source = "rule"

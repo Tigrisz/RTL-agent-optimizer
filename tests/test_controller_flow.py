@@ -269,6 +269,39 @@ class TestController(unittest.TestCase):
         self.assertEqual(len(state.records), 3)
         self.assertFalse(any(r.get("used_reasoner") for r in state.records))
 
+    def test_delay_polish_triggers_after_strong_area_reduction(self):
+        workdir = os.path.join(WORK, "delay_polish")
+        ctrl = Controller(
+            workdir=workdir, case="dp", top="opt_top", design_id="t4",
+            backend="custom", max_iters=3, patience=4, log=lambda _m: None,
+        )
+        seen_fb = []
+
+        def fake_opt(current_rtl, feedback, context, history_path, backend):
+            seen_fb.append(dict(feedback or {}))
+            idx = len(seen_fb)
+            cand = os.path.join(workdir, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        eval_seq = [
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 32, "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 840.0, "delay": 0.99, "delay_unit": "ns", "delay_ltp": 31, "timing_met": True, "cell_count": 240},  # -16% area, -1% delay -> delay_polish!
+            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "timing_met": True, "cell_count": 250},  # polish succeeds!
+            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "timing_met": True, "cell_count": 250},
+        ]
+        ctrl.optimizer = fake_opt
+        ctrl.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl.evaluator = lambda r, cst=None: eval_seq.pop(0)
+        state = ctrl.run(self.rtl)
+        self.assertTrue(seen_fb[1].get("delay_polish"))
+        self.assertFalse(seen_fb[2].get("delay_polish"))
+        self.assertAlmostEqual(state.best["hw_score"], 0.5 * 0.14 + 0.3 * 0.22, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
