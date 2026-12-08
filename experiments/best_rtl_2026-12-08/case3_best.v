@@ -8,42 +8,39 @@ module fixed_point_subtractor #(
     output [N-1:0] c
     );
 
-wire [N-2:0] a_mag = a[N-2:0];
-wire [N-2:0] b_mag = b[N-2:0];
+localparam W = N-1;
 
-// Shared magnitude sum (used by both mixed-sign branches)
-wire [N-2:0] mag_sum = a_mag + b_mag;
+wire sa = a[N-1];
+wire sb = b[N-1];
+wire [W-1:0] ma = a[N-2:0];
+wire [W-1:0] mb = b[N-2:0];
 
-// Strict greater-than on magnitudes
-wire mag_gt = (a_mag > b_mag);
-
-// Zero-Sum Anticipation: detect mag_sum == 0 without carry propagation
-wire [N-2:0] zsa = (a_mag ^ b_mag) ^ { (a_mag[N-3:0] | b_mag[N-3:0]), 1'b0 };
-wire sum_zero = ~(|zsa);
-
+// Shared magnitude sum (used by all sign-differing branches)
+wire [W-1:0] mag_sum = ma + mb;
 // Shared magnitude difference (used by same-sign branch)
-wire [N-2:0] mag_diff = a_mag - b_mag;
+wire [W-1:0] mag_diff = ma - mb;
 
-// Sign logic for mixed-sign branches, factored out of the branch bodies
-// a>=0, b<0 : sign = mag_gt ? 0 : (sum_zero ? 0 : 1)
-// a<0, b>=0 : sign = mag_gt ? (sum_zero ? 0 : 1) : 0
-wire mixed_sign_a_pos = (a[N-1] == 1'b0);
-wire mag_gt_or_nz = mag_gt | ~sum_zero; // mag_gt OR (sum != 0)
-wire mixed_sign = (mag_gt_or_nz) & ~sum_zero; // true when result should be negative
+// Strict magnitude comparison ma > mb
+wire gt = (ma > mb);
 
-// Unified sign for mixed-sign case:
-//   a>=0,b<0: negative iff !mag_gt && !sum_zero
-//   a<0,b>=0: negative iff  mag_gt && !sum_zero
-wire neg_when_a_pos = ~mag_gt & ~sum_zero;
-wire neg_when_a_neg =  mag_gt & ~sum_zero;
-wire mixed_sign_bit = mixed_sign_a_pos ? neg_when_a_pos : neg_when_a_neg;
+// Zero-sum anticipation for mag_sum == 0 (no carry propagation)
+wire [W-1:0] zsa = (ma ^ mb) ^ {(ma[W-2:0] | mb[W-2:0]), 1'b0};
+wire sum_is_zero = ~(|zsa);
 
-// Final selection muxes (moved ahead of arithmetic result selection)
-wire same_sign = (a[N-1] == b[N-1]);
+wire same_sign = (sa == sb);
 
-wire [N-2:0] res_mag = same_sign ? mag_diff : mag_sum;
-wire         res_sign = same_sign ? a[N-1] : mixed_sign_bit;
+// Result magnitude and sign selection
+wire [W-1:0] res_mag = same_sign ? mag_diff : mag_sum;
 
-assign c = { res_sign, res_mag };
+// Sign logic:
+//  same_sign: res sign = sa
+//  a>=0, b<0 (sa=0,sb=1): if ma>mb -> 0 else (sum==0 ? 0 : 1)
+//  a<0, b>=0 (sa=1,sb=0): if ma>mb -> (sum==0 ? 0 : 1) else 0
+wire diff_sign_case = (sa == 1'b0) ? (gt ? 1'b0 : (sum_is_zero ? 1'b0 : 1'b1))
+                                    : (gt ? (sum_is_zero ? 1'b0 : 1'b1) : 1'b0);
+
+wire res_sign = same_sign ? sa : diff_sign_case;
+
+assign c = {res_sign, res_mag};
 
 endmodule
