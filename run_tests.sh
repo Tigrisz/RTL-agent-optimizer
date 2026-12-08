@@ -5,10 +5,16 @@
 # 所以 unittest discover 不会递归进去，必须单独跑一遍。
 set -e
 cd "$(dirname "$0")"
+if [ -f tools.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source tools.env
+  set +a
+fi
 
 echo "== tests/ =="
-python3 -m unittest discover -s tests -v
+PYTHONPATH=. python3 -m unittest discover -s tests -v
 
 echo
 echo "== tests/verification/ =="
-python3 -m unittest discover -s tests/verification -p 'test_*.py' -v
+PYTHONPATH=. python3 -m unittest discover -s tests/verification -p 'test_*.py' -v
