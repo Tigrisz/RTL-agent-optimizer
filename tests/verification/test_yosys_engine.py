@@ -28,6 +28,7 @@ class YosysEngineTests(unittest.TestCase):
         self.assertIn("equiv_struct -icells", script)
         self.assertIn("equiv_simple -undef", script)
         self.assertIn("equiv_status -assert", script)
+        self.assertIn("proc; flatten; memory; opt_clean", script)
 
         miter_script = build_combinational_miter_script(
             golden="C:\\fixtures\\golden.v",
@@ -47,6 +48,7 @@ class YosysEngineTests(unittest.TestCase):
         )
 
         self.assertIn("async2sync", script)
+        self.assertIn("memory", script)
         self.assertIn("equiv_make gold gate equiv", script)
         self.assertIn("equiv_simple -undef -seq 6", script)
         self.assertIn("equiv_induct -undef -seq 6", script)
@@ -63,6 +65,7 @@ class YosysEngineTests(unittest.TestCase):
         )
 
         self.assertIn("async2sync", script)
+        self.assertIn("memory", script)
         self.assertIn("-seq 8", script)
         self.assertIn("-set-at 1 in_rst_n 0 -set-at 2 in_rst_n 1", script)
 
@@ -197,6 +200,25 @@ class YosysEngineTests(unittest.TestCase):
         )
         self.assertIn("-tempinduct -tempinduct-def -maxsteps 10", ti_script)
         self.assertIn("-set-at 1 in_rst_n 0 -set-at 2 in_rst_n 1", ti_script)
+
+    def test_summarize_yosys_error_parses_wide_binary_counterexample_and_diff(self):
+        b_gold = "0" * 64 + "1"
+        b_gate = "0" * 60 + "10001"
+        log = (
+            "SAT proof finished - model found: FAIL!\n"
+            f"  1 \\gold_result -- -- {b_gold}\n"
+            f"  1 \\gate_result -- -- {b_gold}\n"
+            "  1 \\trigger 0 0 0\n"
+            f"  3 \\gold_result -- -- {b_gold}\n"
+            f"  3 \\gate_result -- -- {b_gate}\n"
+            "  3 \\trigger 1 1 1\n"
+            "ERROR: Called with -verify and proof did fail!\n"
+        )
+        summary = summarize_yosys_error(log, "not_equivalent")
+        self.assertIn("counterexample found (step 3):", summary)
+        self.assertIn("diff_result=65'h10", summary)
+        self.assertIn("gold_result=65'h1", summary)
+        self.assertIn("gate_result=65'h11", summary)
 
 
 if __name__ == "__main__":
