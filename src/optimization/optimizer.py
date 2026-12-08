@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -75,9 +76,9 @@ def _summarize_counterexample(ver):
 
 
 def build_prompt(source, profile, rule, feedback, mode):
-    recent = feedback.get("history", [])[-8:]
+    recent = feedback.get("history", [])[-4:]
     compact = [
-        {k: r.get(k) for k in ("strategy_id", "status", "gain", "equivalent", "area", "delay", "timing_met", "is_duplicate", "error_type")}
+        {k: r.get(k) for k in ("strategy_id", "status", "gain", "equivalent", "area", "delay", "timing_met", "error_type")}
         for r in recent
     ]
     last = feedback.get("last") or {}
@@ -85,51 +86,72 @@ def build_prompt(source, profile, rule, feedback, mode):
     ev = last.get("evaluate") or feedback.get("evaluate") or {}
     last_eval = {
         k: ev.get(k)
-        for k in ("status", "area", "area_unit", "delay", "delay_unit", "delay_ltp", "critical_path", "timing_met", "seq_area_ratio")
+        for k in ("status", "area", "delay", "delay_unit", "delay_ltp", "timing_met", "seq_area_ratio")
         if k in ev
     }
     if isinstance(ev.get("cell_area"), dict) and ev["cell_area"]:
-        last_eval["cell_area"] = dict(list(ev["cell_area"].items())[:10])
+        last_eval["cell_area"] = dict(list(ev["cell_area"].items())[:6])
+    raw_base = feedback.get("baseline")
+    compact_base = (
+        {
+            k: raw_base.get(k)
+            for k in ("area", "delay", "delay_unit", "delay_ltp", "seq_area_ratio")
+            if k in raw_base
+        }
+        if isinstance(raw_base, dict)
+        else raw_base
+    )
+    cex_section = _summarize_counterexample(ver)
+    raw_err = str(ver.get("error_log") or ev.get("error_log") or "")
+    err_limit = 300 if cex_section else 650
     info = {
-        "baseline": feedback.get("baseline"),
+        "baseline": compact_base,
         "last_verify": {k: ver.get(k) for k in ("status", "equivalent", "error_type")},
-        "error_excerpt": str(ver.get("error_log") or ev.get("error_log") or "")[-1600:],
+        "error_excerpt": raw_err[-err_limit:] if raw_err else "",
         "last_evaluate": last_eval,
         "history": compact,
         "delay_limit": feedback.get("delay_limit"),
     }
+    # Slim profile for prompt: omit verbose wide_cells, full port dicts, and duplicated hints/contracts.
+    compact_profile = {
+        "top": profile.get("top"),
+        "tags": profile.get("tags"),
+        "ff_count": profile.get("ff_count"),
+        "ff_bits": profile.get("ff_bits"),
+    }
+    if isinstance(profile.get("cells"), dict) and profile["cells"]:
+        top_cells = sorted(profile["cells"].items(), key=lambda kv: kv[1], reverse=True)[:8]
+        compact_profile["cells"] = dict(top_cells)
+    if profile.get("parameters"):
+        compact_profile["parameters"] = profile["parameters"]
+
     register_guidance = ""
     if "register" in (profile.get("tags") or []):
         register_guidance = (
             "\nRegister/Pipeline guidance: You MAY add, remove, narrow, merge, or retime internal registers "
-            "(e.g., precompute partial sums before delay register chains, remove unused registers, compress state widths) "
-            "as long as external cycle-by-cycle I/O latency, reset behavior, and every observable output cycle match 100%; "
-            "the formal verifier proves I/O equivalence across internal register changes."
+            "as long as external cycle-by-cycle I/O latency, reset, and every observable output cycle match 100%."
         )
     timing_guidance = ""
     if mode == "timing_repair":
         timing_guidance = (
-            "\nTiming repair instruction: The current RTL achieved lower area but exceeded delay_limit (or degraded delay). "
-            "Restructure the critical path (balanced tree, segmented carry/borrow, parallel decode, or internal retiming) "
-            "to bring delay under delay_limit while preserving the area reduction as much as possible."
+            "\nTiming repair: Current RTL cut area but exceeded delay_limit. "
+            "Shorten the critical path (balanced tree, segmented carry, parallel decode, or retiming) while keeping area gains."
         )
     elif mode == "delay_polish":
         timing_guidance = (
-            "\nCOMPOUND DELAY POLISH INSTRUCTION: The current RTL ALREADY achieved strong area/FF reduction, while critical-path delay barely improved. "
-            "KEEP all existing area/FF optimizations in the current RTL intact! On top of them, accelerate the critical-path adder/subtractor(s): "
-            "(a) if FF-dominated (seq_area_ratio >= 0.45) with W>=12-bit adders/incrementers, rewrite them as 2-segment (W/2 + W/2) Carry-Select (compute lo, hi0, hi1 in parallel and mux on lo carry-out) — cuts delay ~20-25% for <3% area; "
-            "(b) if combinational multi-stage 8-bit compare-subtract, rewrite each 8-bit add as a compact 2-group (4+4) Carry-Lookahead function (P0=&p[3:0], G0=..., c4=G0) — cuts delay ~8-10% with near-zero area cost."
+            "\nCOMPOUND DELAY POLISH INSTRUCTION: Current RTL ALREADY cut area/FFs while delay barely improved. "
+            "KEEP all existing area/FF optimizations intact! On top of them, rewrite critical-path W>=12-bit adders/incrementers "
+            "as 2-segment (W/2 + W/2) Carry-Select (lo, hi0, hi1 in parallel, muxed on lo carry-out) to cut delay ~20% for <3% area."
         )
     anti_dup = ""
     if compact:
         tried_summary = ", ".join(
-            f"{r.get('strategy_id') or '?'}:{r.get('status')}(eq={r.get('equivalent')},area={r.get('area')},delay={r.get('delay')},dup={r.get('is_duplicate')})"
+            f"{r.get('strategy_id') or '?'}:{r.get('status')}(eq={r.get('equivalent')},area={r.get('area')},delay={r.get('delay')})"
             for r in compact
         )
         anti_dup = (
-            f"\nPreviously tried attempts in this run: [{tried_summary}]. "
-            "Do NOT repeat any previously generated RTL or minor cosmetic/comment/variable-renaming edits; "
-            "produce a genuinely distinct structural transformation."
+            f"\nPreviously tried: [{tried_summary}]. "
+            "Do NOT repeat prior RTL or cosmetic edits; produce a genuinely distinct structural change."
         )
     hints = profile.get("structural_hints") or []
     hints_section = ""
@@ -142,40 +164,31 @@ def build_prompt(source, profile, rule, feedback, mode):
             "\nCRITICAL SEMANTIC CONTRACTS (NEVER VIOLATE):\n"
             + "\n".join(f"- {c}" for c in contracts)
         )
-    cex_section = _summarize_counterexample(ver)
-    cp_info = last_eval.get("critical_path")
-    if not cp_info and isinstance(feedback.get("baseline"), dict):
-        cp_info = feedback["baseline"].get("critical_path")
+    cp_info = ev.get("critical_path")
+    if not cp_info and isinstance(raw_base, dict):
+        cp_info = raw_base.get("critical_path")
     cp_section = ""
     if isinstance(cp_info, dict) and (cp_info.get("start") or cp_info.get("end")):
         cp_section = (
-            f"\nCritical path bottleneck: start={cp_info.get('start')} -> end={cp_info.get('end')} "
-            f"(length={cp_info.get('length')}, delay_ltp={last_eval.get('delay_ltp')}). "
-            "Shortening this path directly boosts the 0.3 * delay_reduction term."
+            f"\nCritical path: {cp_info.get('start')} -> {cp_info.get('end')} "
+            f"(len={cp_info.get('length')}, ltp={last_eval.get('delay_ltp')})."
         )
     plateau_section = ""
     if feedback.get("metric_plateau"):
         plateau_section = (
-            "\nNETLIST PLATEAU DETECTED: Recent distinct edits synthesized to the EXACT same (area, delay) netlist. "
-            "Do NOT do superficial syntax cleanup; apply a genuinely different architectural restructuring."
+            "\nNETLIST PLATEAU DETECTED: Recent edits gave nearly identical (area, delay). "
+            "Abandon dead-code/cosmetic tweaks; apply a fundamentally different architecture (counter/FSM recoding, parallel decode, or carry restructuring)."
         )
     reasoner_hint = ""
     if feedback.get("use_reasoner"):
-        reasoner_hint = (
-            "\nKeep reasoning brief and direct (do not simulate long trace tables). "
-            "Output a concise JSON object with keys strategy, semantic_risks, rtl (complete module)."
-        )
+        reasoner_hint = "\nKeep reasoning concise; output JSON with keys strategy, semantic_risks, rtl."
     prompt = (
-        f"Optimize composite hardware score: 0.5 * area_reduction + 0.3 * delay_reduction while keeping delay <= delay_limit. Mode: {mode}.\n"
-        "Preserve all top-level ports (order, names, widths, signedness), parameters/defaults, "
-        "exact arithmetic and undefined behavior, reset/clock/enable, every observable cycle, "
-        "handshake and external latency. Never modify tests, evaluation scripts, constraints or golden RTL; "
-        "no undocumented assumptions, blackboxes, synthesis-only tricks or simulation tasks. "
-        "Do not infer functionality from module names. Use self-contained synthesizable Verilog/SystemVerilog.\n"
-        f"Circuit profile: {json.dumps(profile, ensure_ascii=False)}\n"
-        f"Primary expert strategy: {rule[0]} {rule[1]}: {rule[3]}\n"
-        f"Alternative directions: {feedback.get('direction', 'optimize composite area+delay score; explore distinct architecture')}\n"
-        f"Evaluation feedback: {json.dumps(info, ensure_ascii=False, default=str)}"
+        f"Optimize composite hardware score: 0.5*area_reduction + 0.3*delay_reduction with delay <= delay_limit. Mode: {mode}.\n"
+        "Preserve exact top-level ports (order/names/widths/signedness), parameters, arithmetic/X semantics, reset/clock/enable, and every observable cycle. "
+        "Self-contained synthesizable Verilog/SV only; no blackboxes or simulation tasks.\n"
+        f"Profile: {json.dumps(compact_profile, ensure_ascii=False)}\n"
+        f"Primary strategy: {rule[0]} {rule[1]}: {rule[3]}\n"
+        f"Feedback: {json.dumps(info, ensure_ascii=False, default=str)}"
         f"{contracts_section}"
         f"{hints_section}"
         f"{cp_section}"
@@ -185,7 +198,6 @@ def build_prompt(source, profile, rule, feedback, mode):
         f"{plateau_section}"
         f"{anti_dup}"
         f"{reasoner_hint}\n"
-        "If repair, correct specific failure without changing contract. "
         "Return JSON object with keys strategy, semantic_risks, rtl (complete source). No markdown.\n"
         f"RTL:\n{source}"
     )
@@ -213,10 +225,17 @@ class Optimizer:
             self.analysis_cache[key] = analyze(path, top, self.yosys)
         return self.analysis_cache[key]
 
-    def _rank_rules(self, p, history, scope, mode, seq_ratio):
+    def _rank_rules(self, p, history, scope, mode, seq_ratio, metric_plateau=False):
         tags = set(p.get("tags") or [])
         ff_bits = p.get("ff_bits") or 0
         seq_heavy = (isinstance(seq_ratio, (int, float)) and seq_ratio >= 0.35) or ("pipeline" in tags)
+        last_tags = set()
+        if metric_plateau and history:
+            last_rid = history[-1].get("strategy_id")
+            for r in RULES:
+                if r[0] == last_rid:
+                    last_tags = set(r[2])
+                    break
 
         def priority(r):
             rid, _name, rtags, _desc = r
@@ -234,6 +253,8 @@ class Optimizer:
                 - 4.0 * self.rule_attempts.get((scope, rid), 0)
                 - 1.5 * fail_or_dup
             )
+            if metric_plateau and last_tags and (set(rtags) & last_tags):
+                score -= 2.5
             if seq_heavy and rid in _REGISTER_RULES:
                 score += 2.5
             if "pipeline" in tags and ff_bits >= 64 and rid in _PIPELINE_CORE_RULES:
@@ -245,6 +266,42 @@ class Optimizer:
             return score
 
         return sorted(RULES, key=priority, reverse=True)
+
+    def _validate_and_save(self, candidate, p, top, scope):
+        """Run fast local safety/duplicate/Yosys-elaboration precheck and persist valid candidate."""
+        h = digest(candidate)
+        if (scope, h) in self.seen:
+            return None, "duplicate", self.seen_ids.get((scope, h), "history"), None
+        if not re.search(r"\bmodule\b", candidate) or re.search(
+            r"`include\b|\$(?:system|fopen|readmem[hb]|finish|stop|display)\b|\b(?:blackbox|whitebox)\b",
+            strip_comments(candidate),
+            re.I,
+        ):
+            return None, "unsafe_or_incomplete_rtl", None, None
+        folder = self.outdir / uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        dest = folder / "candidate.v"
+        dest.write_text(candidate + "\n", encoding="utf-8")
+        cp = self.profile(dest, top)
+        if cp["netlist_status"] == "error":
+            return None, "syntax_or_elaboration", cp.get("error"), None
+        if p["ports"] is not None and (
+            p["ports"] != cp["ports"] or p.get("port_order") != cp.get("port_order") or p["parameters"] != cp["parameters"]
+        ):
+            return None, "interface_mismatch", None, None
+        self.seen.add((scope, h))
+        self.seen_ids[(scope, h)] = folder.name
+        return (dest, folder, cp, h), None, None, None
+
+    @staticmethod
+    def _precheck_rank(parent_profile, cand_profile):
+        """Prefer candidates whose Yosys pre-techmap FF bits or cell counts actually shrank or changed."""
+        p_ff = parent_profile.get("ff_bits") or 0
+        c_ff = cand_profile.get("ff_bits") or 0
+        p_cells = sum((parent_profile.get("cells") or {}).values())
+        c_cells = sum((cand_profile.get("cells") or {}).values())
+        changed = 1 if (c_ff != p_ff or c_cells != p_cells or cand_profile.get("cells") != parent_profile.get("cells")) else 0
+        return (changed, p_ff - c_ff, p_cells - c_cells)
 
     def optimize(self, current_rtl, feedback=None):
         fb = feedback or {}
@@ -297,7 +354,7 @@ class Optimizer:
                 if not self.enable_llm:
                     return result("failed", error_type="no_rule_candidate", error_log="No unused deterministic transform.")
 
-                ranked = self._rank_rules(p, history, scope, mode, seq_ratio)
+                ranked = self._rank_rules(p, history, scope, mode, seq_ratio, metric_plateau=bool(fb.get("metric_plateau")))
                 rule = ranked[0]
                 rid = rule[0]
                 self.attempts[(scope, parent, rid)] = self.attempts.get((scope, parent, rid), 0) + 1
@@ -305,12 +362,6 @@ class Optimizer:
                 if fb.get("variant") == "fixed":
                     rule = ["fixed", "generic", [], "Improve area and delay without changing functionality."]
                     rid = "fixed"
-                prompt = (
-                    build_prompt(src, p, rule, fb, mode)
-                    if fb.get("variant") != "fixed"
-                    else "Return JSON with complete equivalent rtl, optimize synthesized area without increasing delay, preserve ports and cycles. RTL:\n"
-                    + src
-                )
                 max_tokens = int(fb.get("max_output_tokens", os.getenv("LLM_MAX_TOKENS", "4096")))
                 timeout = int(float(fb.get("timeout", os.getenv("LLM_TIMEOUT_SECONDS", "90"))))
                 temp = float(fb.get("temperature", 0.5))
@@ -325,6 +376,110 @@ class Optimizer:
                     client_kwargs["max_tokens"] = min(max(max_tokens, 8192), max(8192, reasoner_cap))
                     client_kwargs["timeout"] = max(timeout, 180)
                     model_used = reasoner_model
+
+                # Lightweight dual-candidate rescue (parallel chat calls across 2 distinct rule families)
+                if fb.get("dual_rescue") and fb.get("variant") != "fixed" and len(ranked) > 1 and not fb.get("use_reasoner"):
+                    r0_tags = set(rule[2])
+                    rule_b = min(ranked[1:6], key=lambda r: len(set(r[2]) & r0_tags))
+                    self.attempts[(scope, parent, rule_b[0])] = self.attempts.get((scope, parent, rule_b[0]), 0) + 1
+                    self.rule_attempts[(scope, rule_b[0])] = self.rule_attempts.get((scope, rule_b[0]), 0) + 1
+                    p_a = build_prompt(src, p, rule, fb, mode)
+                    p_b = build_prompt(src, p, rule_b, fb, mode)
+                    kw_a = dict(client_kwargs, temperature=max(0.35, min(0.55, temp)))
+                    kw_b = dict(client_kwargs, temperature=min(0.85, temp + 0.2))
+
+                    def _call_one(pr, kw, r_item):
+                        try:
+                            o_res, u_res = self.client(pr, **kw)
+                            return (o_res, u_res, r_item, None)
+                        except LLMError as exc:
+                            return (None, getattr(exc, "usage", None), r_item, exc)
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                        f_a = pool.submit(_call_one, p_a, kw_a, rule)
+                        f_b = pool.submit(_call_one, p_b, kw_b, rule_b)
+                        raw_results = [f_a.result(), f_b.result()]
+
+                    valid_items = []
+                    last_err = None
+                    last_fail_type = None
+                    last_fail_log = None
+                    for o_res, u_res, r_item, exc in raw_results:
+                        usage = _merge_usage(usage, u_res)
+                        if exc is not None:
+                            last_err = exc
+                            continue
+                        cand_src = o_res["rtl"].strip()
+                        strat_str = str(o_res.get("strategy") or r_item[1])[:300]
+                        saved, err_t, err_l, _ = self._validate_and_save(cand_src, p, top, scope)
+                        if saved is not None:
+                            dest_s, folder_s, cp_s, h_s = saved
+                            rank_key = self._precheck_rank(p, cp_s)
+                            valid_items.append((rank_key, dest_s, folder_s, cp_s, h_s, strat_str, r_item[0]))
+                        else:
+                            last_fail_type, last_fail_log = err_t, err_l
+
+                    if valid_items:
+                        valid_items.sort(key=lambda item: item[0], reverse=True)
+                        _, dest, folder, cp, h, strategy, rid = valid_items[0]
+                        alt_cand = None
+                        if len(valid_items) > 1:
+                            _, a_dest, a_folder, _a_cp, a_h, a_strat, a_rid = valid_items[1]
+                            alt_cand = {
+                                "candidate_path": str(a_dest),
+                                "candidate_id": a_folder.name,
+                                "run_id": a_folder.name,
+                                "strategy": a_strat,
+                                "strategy_id": a_rid,
+                                "candidate_hash": a_h,
+                            }
+                        meta = dict(
+                            strategy=strategy,
+                            strategy_id=rid,
+                            source="llm",
+                            parent_hash=parent,
+                            candidate_hash=h,
+                            usage=usage,
+                            generation_time=round(time.monotonic() - start, 3),
+                            verification_status="not_run",
+                            model_used=model_used,
+                            dual_rescue=True,
+                        )
+                        out = result(
+                            "success",
+                            candidate_path=str(dest),
+                            precheck=cp["netlist_status"],
+                            candidate_id=folder.name,
+                            run_id=folder.name,
+                            is_mock=False,
+                            is_duplicate=False,
+                            duplicate_of=None,
+                            alt_candidate=alt_cand,
+                            **meta,
+                        )
+                        (folder / "generation.json").write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+                        return out
+                    if last_fail_type is not None:
+                        return result(
+                            "failed",
+                            strategy_id=rid,
+                            error_type=last_fail_type,
+                            error_log=str(last_fail_log or ""),
+                            usage=usage,
+                            generation_time=round(time.monotonic() - start, 3),
+                            is_mock=False,
+                            is_duplicate=(last_fail_type == "duplicate"),
+                        )
+                    if last_err is not None:
+                        last_err.usage = usage
+                        raise last_err
+
+                prompt = (
+                    build_prompt(src, p, rule, fb, mode)
+                    if fb.get("variant") != "fixed"
+                    else "Return JSON with complete equivalent rtl, optimize synthesized area without increasing delay, preserve ports and cycles. RTL:\n"
+                    + src
+                )
                 obj, usage = self.client(prompt, **client_kwargs)
                 candidate = obj["rtl"].strip()
                 strategy = str(obj.get("strategy") or rule[1])[:300]

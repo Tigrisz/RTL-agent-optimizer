@@ -181,49 +181,36 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
     hints = []
     if "pipeline" in tags and "add" in tags and (ff_bits >= 64 or len(re.findall(r"_ff\d*\b", s, re.I)) >= 4):
         hints.append(
-            "operand_delay_chain: Multiple operand segments appear to be delayed across pipeline registers before addition; "
-            "precompute widened (W+1) partial sums before the delay chain to cut flip-flop area ~15-30% while keeping cycle-exact latency, enable, and reset "
-            "(keep each adder expression simple on the first pass; delay-polishing via Carry-Select can be applied in a follow-up pass)."
+            "operand_delay_chain: Precompute widened (W+1) partial sums before operand delay chains to cut flip-flop area ~15-30% "
+            "(keep adders simple on pass 1; keep latency, enable, and reset exact)."
         )
     if "register" not in tags and (counts.get("add", 0) + counts.get("sub", 0)) >= 3 and counts.get("mux", 0) >= 3:
         hints.append(
-            "duplicated_branch_arith: Mutually exclusive branches repeat add/sub operations. "
-            "(1) Deduplicate identical branch operations (e.g. a+b and b+a -> single shared mag_sum = a+b, and separate mag_diff = a-b). "
-            "WARNING: for wide (>=24-bit) add/sub, AVOID gating all operand bits with a single 1-bit sign-control net (sel ? ~b : b) as high fanout on sel inflates ABC stime delay +40-50%! "
-            "(2) If checking whether a wide sum equals zero ((a+b)[W-1:0] == 0), use Zero-Sum Anticipation (ZSA) WITHOUT carry propagation: "
-            "zsa = (a ^ b) ^ {(a[W-2:0] | b[W-2:0]), 1'b0}; sum_is_zero = ~(|zsa); — cuts critical path delay ~10-15% AND lowers area!"
+            "duplicated_branch_arith: Share identical branch sums (a+b / b+a) into one adder and keep a-b separate "
+            "(avoid gating >=24-bit operands with a single high-fanout 1-bit control net). "
+            "For zero-check (a+b)==0, use carry-free Zero-Sum Anticipation: ~(|((a^b) ^ {(a[W-2:0]|b[W-2:0]), 1'b0}))."
         )
     if counts.get("compare", 0) >= 4 and counts.get("sub", 0) >= 4:
         hints.append(
-            "compare_subtract_chain: Repeated compare-and-subtract stages form a deep combinational critical path. "
-            "NEVER serialize a wide OR-reduction (|diff) after subtraction (inflates delay +45%). "
-            "Best delay+area pattern for repeated strict (cand > B) & truncated (cand - B) chains: "
-            "(1) Precompute invariant nb = ~B and negB = nb + 1 ONCE outside the chain; "
-            "(2) For each (W+1)-bit {msb, low[W-1:0]} vs W-bit unsigned B stage, reduce both comparator and subtractor to W bits in PARALLEL: "
-            "gt = msb | (({1'b0, low} + {1'b0, nb})[W]) (1's-complement carry gives exact strict low > B!) "
-            "and diff = low + negB (WARNING: low + ~B = low - B - 1, NEVER use it directly as diff without +1!), then select rem = gt ? diff : low; "
-            "(3) Remove dead signals and redundant width extensions."
+            "compare_subtract_chain: Repeated strict '>' compare-subtract stages form a deep chain. "
+            "NEVER serialize |diff OR-reduction after subtraction (inflates delay +45%). "
+            "Instead: precompute invariant ~B and (-B) once outside the chain; keep each stage's compare and truncated W-bit subtract in parallel "
+            "(MSB=1 guarantees strictly greater; use 1's-complement carry of low+~B for strict low>B, and low+(-B) for diff — never omit +1!), and drop dead signals/casts."
         )
     if "memory" in tags or re.search(r"\d+'[bh]x\b", s, re.I):
         hints.append(
-            "small_memory_or_x_output: Small storage array or explicit X don't-care output detected. "
-            "AVOID shift-register recoding (3-way hold/up/down muxes worsen area and delay) and KEEP existing synchronous reset-clearing loops on the storage array "
-            "(removing array reset adds !rst gating in series with pointer decode and inflates delay ~25%). "
-            "Instead: (1) REMOVE unobservable clear-on-pop writes (writing 0 to a popped array slot overwritten before next read — reduces BOTH area and delay); "
-            "(2) Simplify pointer/flag decode and enable expressions while strictly preserving partial-reset register retention and blocking-assignment order."
+            "small_memory_or_x_output: Avoid shift-register recoding (3-way muxes hurt area/delay) and keep existing synchronous array reset loops. "
+            "Remove unobservable clear-on-pop writes (popped slot overwritten before next read) and simplify flag/pointer decode while preserving partial-reset retention."
         )
     if "register" not in tags and "add" in tags and re.search(r"\bcase\s*\(", s):
         hints.append(
-            "late_conditional_increment: Combinational module combines case-decoded control logic with addition (e.g. wide_vec + flag). "
-            "Precompute inc = wide_vec + 1'b1 in parallel with decoding the 1-bit control flag, then select (flag ? inc : wide_vec) with a final 2:1 MUX "
-            "(and use parallel one-hot/decoded flag equations) to keep late control signals off the carry chain — cuts delay ~20-30% with equal or lower area."
+            "late_conditional_increment: Precompute inc = wide_vec + 1'b1 in parallel with 1-bit flag decode, then select (flag ? inc : wide_vec) via a final MUX to cut delay ~20-30%."
         )
     narrow_regs = _detect_partial_bit_read_regs(s)
     if "register" in tags and narrow_regs:
         hints.append(
-            f"partial_bit_read_registers: Wide register(s) [{', '.join(narrow_regs)}] are only read at 1-2 specific bit positions; "
-            "make clean, low-risk incremental changes: compress them to 1-bit sign/flag FFs and replace conditional two's-complement negations with XOR+carry ((x ^ {W{en}}) + en) "
-            "while keeping existing counter timing, shift-register semantics, and any partial-reset registers intact (do NOT change iteration counts or turn registered operands into unlatched combinational logic)."
+            f"partial_bit_read_registers: Wide register(s) [{', '.join(narrow_regs)}] are only read at 1-2 bit positions; "
+            "compress them to 1-bit sign/flag FFs and use XOR+carry conditional negation while keeping counter timing, shift registers, and partial-reset registers intact."
         )
     return hints
 

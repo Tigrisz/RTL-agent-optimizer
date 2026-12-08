@@ -222,6 +222,11 @@ class TestControllerAdapter(unittest.TestCase):
         self.assertIn('module m', obj['rtl'])
         self.assertIn('endmodule', obj['rtl'])
 
+        # Truncated/broken JSON with escaped newlines inside `"rtl": "..."`
+        broken_json = '{"strategy": "cut", "rtl": "module m(input a, output y);\\n  assign y = a;\\nendmodule\\n'
+        obj2 = _parse_json_object(broken_json)
+        self.assertIn('\n  assign y = a;\nendmodule', obj2['rtl'])
+
     def test_semantic_contracts_and_counterexample_diagnosis(self):
         from src.optimization.analyzer import analyze
         from src.optimization.optimizer import _summarize_counterexample
@@ -294,5 +299,32 @@ class TestControllerAdapter(unittest.TestCase):
             self.assertIn('Mode: delay_polish', captured[0])
             self.assertIn('COMPOUND DELAY POLISH INSTRUCTION', captured[0])
             self.assertIn(res['strategy_id'], ('R09', 'R04', 'R07'))
+            # Slim prompt check: wide_cells should not bloat prompt JSON
+            self.assertNotIn('wide_cells', captured[0])
+
+    def test_dual_rescue_generates_primary_and_alt_candidate(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            p = root / 'gold.v'
+            p.write_text(RTL, encoding='utf-8')
+            calls = []
+
+            def fake(prompt, **kw):
+                calls.append(kw.get('temperature'))
+                idx = len(calls)
+                rtl = (
+                    'module unit(input a,input b,output y); assign y = b & a; endmodule'
+                    if idx == 1
+                    else 'module unit(input a,input b,output y); assign y = ~(~a | ~b); endmodule'
+                )
+                return {'rtl': rtl, 'strategy': f'dual_{idx}'}, {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            res = o.optimize(p, {'top': 'unit', 'run_id': 'dr', 'dual_rescue': True})
+            self.assertEqual(res['status'], 'success')
+            self.assertTrue(res.get('dual_rescue'))
+            self.assertEqual(res['usage']['total_tokens'], 30)
+            self.assertIsInstance(res.get('alt_candidate'), dict)
+            self.assertTrue(Path(res['alt_candidate']['candidate_path']).is_file())
 
 if __name__=='__main__': unittest.main()

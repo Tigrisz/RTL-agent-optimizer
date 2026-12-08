@@ -289,10 +289,10 @@ class TestController(unittest.TestCase):
             }
 
         eval_seq = [
-            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 32, "timing_met": True, "cell_count": 300},
-            {"status": "success", "area": 840.0, "delay": 0.99, "delay_unit": "ns", "delay_ltp": 31, "timing_met": True, "cell_count": 240},  # -16% area, -1% delay -> delay_polish!
-            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "timing_met": True, "cell_count": 250},  # polish succeeds!
-            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "timing_met": True, "cell_count": 250},
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 32, "seq_area_ratio": 0.65, "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 840.0, "delay": 0.99, "delay_unit": "ns", "delay_ltp": 31, "seq_area_ratio": 0.60, "timing_met": True, "cell_count": 240},  # -16% area, -1% delay -> delay_polish!
+            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "seq_area_ratio": 0.58, "timing_met": True, "cell_count": 250},  # polish succeeds!
+            {"status": "success", "area": 860.0, "delay": 0.78, "delay_unit": "ns", "delay_ltp": 24, "seq_area_ratio": 0.58, "timing_met": True, "cell_count": 250},
         ]
         ctrl.optimizer = fake_opt
         ctrl.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
@@ -301,6 +301,51 @@ class TestController(unittest.TestCase):
         self.assertTrue(seen_fb[1].get("delay_polish"))
         self.assertFalse(seen_fb[2].get("delay_polish"))
         self.assertAlmostEqual(state.best["hw_score"], 0.5 * 0.14 + 0.3 * 0.22, places=4)
+
+    def test_dual_rescue_alt_candidate_and_relaxed_plateau(self):
+        workdir = os.path.join(WORK, "dual_rescue")
+        ctrl = Controller(
+            workdir=workdir, case="dr", top="opt_top", design_id="t5",
+            backend="custom", max_iters=4, patience=4, log=lambda _m: None,
+        )
+        seen_fb = []
+
+        def fake_opt(current_rtl, feedback, context, history_path, backend):
+            seen_fb.append(dict(feedback or {}))
+            idx = len(seen_fb)
+            cand = os.path.join(workdir, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            out = {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+            if feedback and feedback.get("dual_rescue"):
+                alt = os.path.join(workdir, f"alt_{idx}.v")
+                with open(alt, "w", encoding="utf-8") as fh:
+                    fh.write(RTL)
+                out["alt_candidate"] = {
+                    "candidate_path": alt, "run_id": f"alt_{idx}", "strategy": "alt_win",
+                }
+            return out
+
+        eval_map = [
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},  # base
+            {"status": "success", "area": 100.3, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},  # it1: hw=-0.0015
+            {"status": "success", "area": 100.4, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},  # it2: hw=-0.0020 -> near_zero_streak=2 -> plateau + dual_rescue!
+            {"status": "success", "area": 100.2, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},  # it3 primary: rejected_metric
+            {"status": "success", "area": 92.0, "delay": 0.90, "delay_unit": "ns", "timing_met": True, "cell_count": 90},    # it3 alt: accepted (+0.07)!
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},   # it4: no_improve -> high_gain_converged
+        ]
+        ctrl.optimizer = fake_opt
+        ctrl.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl.evaluator = lambda r, cst=None: eval_map.pop(0)
+        state = ctrl.run(self.rtl)
+        self.assertTrue(seen_fb[2].get("metric_plateau"))
+        self.assertTrue(seen_fb[2].get("dual_rescue"))
+        self.assertEqual(state.records[2]["decision"], "accepted")
+        self.assertEqual(state.records[2]["strategy"], "alt_win")
+        self.assertEqual(state.stop_reason, "high_gain_converged")
 
 
 if __name__ == "__main__":

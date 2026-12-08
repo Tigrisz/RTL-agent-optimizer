@@ -99,14 +99,34 @@ def _parse_json_object(text):
         except ValueError:
             pass
 
-    # Fallback: recover fenced or unfenced complete Verilog module if JSON formatting broke.
+    # Fallback 1: recover escaped `"rtl": "module ... endmodule..."` from malformed/truncated JSON.
+    esc_rtl = re.search(r'"rtl"\s*:\s*"((?:[^"\\]|\\.)*?endmodule(?:[^"\\]|\\.)*?)(?:"|$)', raw, re.S)
+    if esc_rtl:
+        frag = esc_rtl.group(1)
+        try:
+            unescaped = json.loads('"' + frag + '"')
+        except ValueError:
+            unescaped = (
+                frag.replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+            )
+        if re.search(r"\bmodule\b", unescaped) and re.search(r"\bendmodule\b", unescaped):
+            return {"rtl": unescaped.strip(), "strategy": "recovered_from_escaped_json", "semantic_risks": []}
+
+    # Fallback 2: recover fenced or unfenced complete Verilog module if JSON formatting broke.
     fence = re.search(r"```(?:systemverilog|verilog|sv|v)?\s*([\s\S]*?\bmodule\b[\s\S]*?\bendmodule\b[\s\S]*?)```", raw, re.I)
     if fence:
         rtl_src = fence.group(1).strip()
         return {"rtl": rtl_src, "strategy": "recovered_from_code_fence", "semantic_risks": []}
     mod_match = re.search(r"(\bmodule\s+[A-Za-z_]\w*[\s\S]*?\bendmodule\b)", raw)
     if mod_match:
-        return {"rtl": mod_match.group(1).strip(), "strategy": "recovered_from_raw_rtl", "semantic_risks": []}
+        cand_rtl = mod_match.group(1).strip()
+        if "\\n" in cand_rtl and "\n" not in cand_rtl:
+            cand_rtl = cand_rtl.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+        return {"rtl": cand_rtl, "strategy": "recovered_from_raw_rtl", "semantic_risks": []}
     raise ValueError("no JSON object found in model response")
 
 
