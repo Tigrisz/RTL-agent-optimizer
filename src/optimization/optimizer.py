@@ -177,7 +177,8 @@ def build_prompt(source, profile, rule, feedback, mode):
     if feedback.get("metric_plateau"):
         plateau_section = (
             "\nNETLIST PLATEAU DETECTED: Recent edits gave nearly identical (area, delay). "
-            "Abandon dead-code/cosmetic tweaks; apply a fundamentally different architecture (counter/FSM recoding, parallel decode, or carry restructuring)."
+            "Yosys ALREADY deletes unused/duplicate registers automatically — do NOT repeat dead-register cleanup! "
+            "Apply a real active-datapath change (factor shared enables, move mux before adder, recode counter/decode, or restructure carry)."
         )
     reasoner_hint = ""
     if feedback.get("use_reasoner"):
@@ -363,6 +364,8 @@ class Optimizer:
                     rule = ["fixed", "generic", [], "Improve area and delay without changing functionality."]
                     rid = "fixed"
                 max_tokens = int(fb.get("max_output_tokens", os.getenv("LLM_MAX_TOKENS", "4096")))
+                if len(src) >= 2200:
+                    max_tokens = max(max_tokens, 6144)
                 timeout = int(float(fb.get("timeout", os.getenv("LLM_TIMEOUT_SECONDS", "90"))))
                 temp = float(fb.get("temperature", 0.5))
                 if fb.get("metric_plateau"):
@@ -377,14 +380,24 @@ class Optimizer:
                     client_kwargs["timeout"] = max(timeout, 180)
                     model_used = reasoner_model
 
-                # Lightweight dual-candidate rescue (parallel chat calls across 2 distinct rule families)
+                # Lightweight dual-candidate rescue (parallel chat calls across 2 distinct rule families;
+                # hybrid mode when in repair/timing_repair: branch A repairs current candidate while branch B explores fresh from best.v)
                 if fb.get("dual_rescue") and fb.get("variant") != "fixed" and len(ranked) > 1 and not fb.get("use_reasoner"):
                     r0_tags = set(rule[2])
                     rule_b = min(ranked[1:6], key=lambda r: len(set(r[2]) & r0_tags))
                     self.attempts[(scope, parent, rule_b[0])] = self.attempts.get((scope, parent, rule_b[0]), 0) + 1
                     self.rule_attempts[(scope, rule_b[0])] = self.rule_attempts.get((scope, rule_b[0]), 0) + 1
                     p_a = build_prompt(src, p, rule, fb, mode)
-                    p_b = build_prompt(src, p, rule_b, fb, mode)
+                    fresh_path_str = fb.get("fresh_explore_rtl_path")
+                    if mode in ("repair", "timing_repair") and isinstance(fresh_path_str, str) and Path(fresh_path_str).is_file():
+                        fresh_path = Path(fresh_path_str).resolve()
+                        fresh_src = fresh_path.read_text(encoding="utf-8")
+                        fresh_p = self.profile(fresh_path, top)
+                        fb_b = dict(fb, repair=False, timing_repair=False)
+                        fb_b.pop("reference_rtl", None)
+                        p_b = build_prompt(fresh_src, fresh_p, rule_b, fb_b, "explore")
+                    else:
+                        p_b = build_prompt(src, p, rule_b, fb, mode)
                     kw_a = dict(client_kwargs, temperature=max(0.35, min(0.55, temp)))
                     kw_b = dict(client_kwargs, temperature=min(0.85, temp + 0.2))
 
@@ -491,12 +504,15 @@ class Optimizer:
                     retry_rid = retry_rule[0]
                     self.attempts[(scope, parent, retry_rid)] = self.attempts.get((scope, parent, retry_rid), 0) + 1
                     self.rule_attempts[(scope, retry_rid)] = self.rule_attempts.get((scope, retry_rid), 0) + 1
-                    retry_prompt = (
-                        build_prompt(src, p, retry_rule, fb, mode)
-                        + "\nCRITICAL: Previous attempt produced duplicate RTL; apply a genuinely different structural transformation."
+                    dup_note = (
+                        "\nCRITICAL: Previous repair output was byte-for-byte identical to the broken candidate; "
+                        "you MUST fix the exact counterexample bug or cleanly rewrite from reference semantics."
+                        if mode in ("repair", "timing_repair")
+                        else "\nCRITICAL: Previous attempt produced duplicate RTL; apply a genuinely different structural transformation."
                     )
+                    retry_prompt = build_prompt(src, p, retry_rule, fb, mode) + dup_note
                     retry_kwargs = dict(client_kwargs)
-                    retry_kwargs["temperature"] = min(0.85, temp + 0.25)
+                    retry_kwargs["temperature"] = min(0.85, temp + 0.30)
                     try:
                         obj2, usage2 = self.client(retry_prompt, **retry_kwargs)
                         usage = _merge_usage(usage, usage2)

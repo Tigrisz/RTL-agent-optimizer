@@ -2,7 +2,7 @@
 ["R01","common subexpression",["arithmetic","mux"],"Extract repeated equal-width operations, then share their results."],
 ["R02","mutually exclusive resource sharing",["mux","arithmetic"],"Move muxes before shared arithmetic only when operands and timing justify it."],
 ["R03","unified add/sub",["add","sub"],"Deduplicate identical branch sums/diffs; avoid gating >=24-bit operand bits with a high-fanout 1-bit control net (hurts ABC stime delay). For zero-check on a sum (a+b)==0, use Zero-Sum Anticipation: ~(|((a^b)^{a[W-2:0]|b[W-2:0],1'b0}))."],
-["R04","compare/subtract reuse",["compare","sub"],"For repeated strict '>' compare-subtract chains, precompute nb=~B and negB=nb+1 once; reduce (W+1)-bit {msb,low} vs W-bit B to W-bit parallel gt=msb|(({1'b0,low}+{1'b0,nb})[W]) and diff=low+negB (never serialize |diff OR trees and never omit +1)."],
+["R04","compare/subtract reuse",["compare","sub"],"Reuse borrow/carry or magnitude comparison alongside subtraction only when exact tie/equality and critical-path delay stay clean; avoid serializing wide |diff OR trees after subtraction."],
 ["R05","width reduction",["arithmetic","register"],"Derive reachable bit widths and preserve all truncation, sign extension and overflow."],
 ["R06","constant strength reduction",["mul","shift","arithmetic"],"Replace constant operations by smaller exact shift/add or decode networks."],
 ["R07","balanced arithmetic tree",["add","arithmetic"],"Reassociate only at equivalent precision; balance serial sums."],

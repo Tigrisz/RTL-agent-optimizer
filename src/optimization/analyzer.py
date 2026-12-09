@@ -132,12 +132,14 @@ def _detect_semantic_contracts(s, tags, counts):
         )
 
     # 4) Strict inequality in repeated compare-subtract chains (e.g. strict b < cand vs standard b <= cand).
-    if counts.get("compare", 0) >= 4 and counts.get("sub", 0) >= 4:
-        if re.search(r"(?<![<>=!])<(?!<|=)|(?<![<>=!])>(?!>|=)", s):
-            contracts.append(
-                "strict_inequality_arith: Repeated compare-subtract stages use strict '<' or '>' (NOT '<=' or '>='); "
-                "preserve exact tie/equality boundary behavior (do NOT replace with native '/' or '%' operators)."
-            )
+    expr_s = re.sub(r"\[[^\]]*\]", "", s)
+    strict_cmp_cnt = len(re.findall(r"(?<![<>=!])<(?!<|=)|(?<![<>=!])>(?!>|=)", expr_s))
+    real_sub_cnt = len(re.findall(r"(?<!-)-(?!-)", expr_s))
+    if "register" not in tags and strict_cmp_cnt >= 4 and real_sub_cnt >= 4:
+        contracts.append(
+            "strict_inequality_arith: Repeated compare-subtract stages use strict '<' or '>' (NOT '<=' or '>='); "
+            "preserve exact tie/equality boundary behavior (do NOT replace with native '/' or '%' operators)."
+        )
 
     return contracts
 
@@ -179,25 +181,35 @@ def _detect_partial_bit_read_regs(s):
 def _detect_structural_hints(s, tags, counts, ff_bits=0):
     """Detect general structural optimization patterns (never keyed on case names)."""
     hints = []
+    # Strip bit-slice brackets `[N-1:0]` before counting true arithmetic/comparison ops.
+    expr_s = re.sub(r"\[[^\]]*\]", "", s)
+    real_add_cnt = len(re.findall(r"(?<!\+)\+(?!\+)", expr_s))
+    real_sub_cnt = len(re.findall(r"(?<!-)-(?!-)", expr_s))
+    strict_cmp_cnt = len(re.findall(r"(?<![<>=!])<(?!<|=)|(?<![<>=!])>(?!>|=)", expr_s))
+    is_cmp_sub_chain = ("register" not in tags and strict_cmp_cnt >= 4 and real_sub_cnt >= 4)
+
     if "pipeline" in tags and "add" in tags and (ff_bits >= 64 or len(re.findall(r"_ff\d*\b", s, re.I)) >= 4):
         hints.append(
             "operand_delay_chain: Precompute widened (W+1) partial sums before operand delay chains to cut flip-flop area ~15-30% "
-            "(keep adders simple on pass 1; keep latency, enable, and reset exact)."
+            "(keep adders simple on pass 1; keep latency, enable, reset, and every output-slice delay-register stage count exact)."
         )
-    if "register" not in tags and (counts.get("add", 0) + counts.get("sub", 0)) >= 3 and counts.get("mux", 0) >= 3:
+    if "register" not in tags and not is_cmp_sub_chain and (real_add_cnt + real_sub_cnt) >= 3 and counts.get("mux", 0) >= 3:
         hints.append(
             "duplicated_branch_arith: Share identical branch sums (a+b / b+a) into one adder and keep a-b separate "
             "(avoid gating >=24-bit operands with a single high-fanout 1-bit control net). "
-            "For zero-check (a+b)==0, use carry-free Zero-Sum Anticipation: ~(|((a^b) ^ {(a[W-2:0]|b[W-2:0]), 1'b0}))."
+            "For zero-check on a W-bit unsigned magnitude sum (ma+mb == 0, excluding sign bit), use carry-free Zero-Sum Anticipation: "
+            "zsa = (ma ^ mb) ^ {(ma[W-2:0] | mb[W-2:0]), 1'b0}; sum_is_zero = ~(|zsa); (ensure W matches the magnitude slice width!)."
         )
-    if counts.get("compare", 0) >= 4 and counts.get("sub", 0) >= 4:
+    if is_cmp_sub_chain:
         hints.append(
             "compare_subtract_chain: Repeated strict '>' compare-subtract stages form a deep chain. "
             "NEVER serialize |diff OR-reduction after subtraction (inflates delay +45%). "
-            "Instead: precompute invariant ~B and (-B) once outside the chain; keep each stage's compare and truncated W-bit subtract in parallel "
-            "(MSB=1 guarantees strictly greater; use 1's-complement carry of low+~B for strict low>B, and low+(-B) for diff — never omit +1!), and drop dead signals/casts."
+            "Instead: precompute W-bit invariants `nb = ~B` and `negB = nb + 1` once outside the chain; "
+            "in each (W+1)-bit stage `cand = {rem, bit}`, run compare and W-bit subtract in parallel using carry-out MSB: "
+            "`sum_nb = {1'b0, cand[W-1:0]} + {1'b0, nb}; gt = cand[W] | sum_nb[W]; rem = gt ? (cand[W-1:0] + negB) : cand[W-1:0];` "
+            "(keep the initial W-bit stage's exact strict '>' tie behavior intact; NEVER use `sum > 0` or 2's-comp `a+(-b)` for strict '>')."
         )
-    if "memory" in tags or re.search(r"\d+'[bh]x\b", s, re.I):
+    if "register" in tags and ("memory" in tags or re.search(r"\d+'[bh]x\b", s, re.I)):
         hints.append(
             "small_memory_or_x_output: Avoid shift-register recoding (3-way muxes hurt area/delay) and keep existing synchronous array reset loops. "
             "Remove unobservable clear-on-pop writes (popped slot overwritten before next read) and simplify flag/pointer decode while preserving partial-reset retention."
@@ -211,6 +223,20 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
         hints.append(
             f"partial_bit_read_registers: Wide register(s) [{', '.join(narrow_regs)}] are only read at 1-2 bit positions; "
             "compress them to 1-bit sign/flag FFs and use XOR+carry conditional negation while keeping counter timing, shift registers, and partial-reset registers intact."
+        )
+    if (
+        "register" in tags
+        and "memory" not in tags
+        and "<=" in s
+        and real_add_cnt >= 1
+        and re.search(r"\belse\s+if\s*\([^)]*&&[^)]*\)", s)
+    ):
+        hints.append(
+            "shared_enable_accumulator: Repeated enable guards (else if (en && cond) ... else if (en) ...) detected in sequential adder/counter logic. "
+            "Note: Yosys already eliminates unused duplicate registers automatically — do NOT stop at deleting dead registers! "
+            "Factor the shared enable `if (en)` outside the inner `if (cond)`, size all counter/reset/operand literals to exact register widths "
+            "(e.g. explicit zero-extension for narrower inputs, `&count` for max-count), and precompute `sum_next = acc + in` in parallel with `cond` "
+            "so the 2:1 select mux sits AFTER the adder (do NOT gate `acc` before the adder, which pushes `cond` onto the carry chain and hurts delay)."
         )
     return hints
 

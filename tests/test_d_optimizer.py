@@ -327,4 +327,37 @@ class TestControllerAdapter(unittest.TestCase):
             self.assertIsInstance(res.get('alt_candidate'), dict)
             self.assertTrue(Path(res['alt_candidate']['candidate_path']).is_file())
 
+    def test_hybrid_dual_rescue_splits_repair_and_fresh_explore(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            best_v = root / 'best.v'
+            bad_v = root / 'bad.v'
+            best_v.write_text(RTL, encoding='utf-8')
+            bad_v.write_text('module unit(input a,input b,output y); assign y = a | b; endmodule', encoding='utf-8')
+            prompts = []
+
+            def fake(prompt, **kw):
+                prompts.append(prompt)
+                rtl = (
+                    'module unit(input a,input b,output y); assign y = b & a; endmodule'
+                    if 'Mode: repair' in prompt
+                    else 'module unit(input a,input b,output y); assign y = ~(~a | ~b); endmodule'
+                )
+                return {'rtl': rtl, 'strategy': 'hybrid'}, {'total_tokens': 12}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            res = o.optimize(bad_v, {
+                'top': 'unit',
+                'run_id': 'hdr',
+                'repair': True,
+                'dual_rescue': True,
+                'reference_rtl': RTL,
+                'fresh_explore_rtl_path': str(best_v),
+                'verify': {'status': 'failed', 'equivalent': False, 'error_log': 'cex'},
+            })
+            self.assertEqual(res['status'], 'success')
+            self.assertEqual(len(prompts), 2)
+            self.assertTrue(any('Mode: repair' in pr for pr in prompts))
+            self.assertTrue(any('Mode: explore' in pr for pr in prompts))
+
 if __name__=='__main__': unittest.main()

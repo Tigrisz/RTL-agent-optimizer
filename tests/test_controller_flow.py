@@ -347,6 +347,122 @@ class TestController(unittest.TestCase):
         self.assertEqual(state.records[2]["strategy"], "alt_win")
         self.assertEqual(state.stop_reason, "high_gain_converged")
 
+    def test_hybrid_dual_rescue_triggers_during_repair_and_low_gain_early_stop(self):
+        # 1) Hybrid dual-rescue must NOT be blocked when stuck at 0.0 during repair
+        workdir = os.path.join(WORK, "hybrid_dr")
+        ctrl = Controller(
+            workdir=workdir, case="hdr", top="opt_top", design_id="t6",
+            backend="custom", max_iters=5, patience=4, log=lambda _m: None,
+        )
+        seen_fb = []
+
+        def fake_opt(current_rtl, feedback, context, history_path, backend):
+            seen_fb.append(dict(feedback or {}))
+            idx = len(seen_fb)
+            cand = os.path.join(workdir, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ver_seq = [
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex1"},  # it1 -> repair
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex2"},  # it2 -> repair + no_improve=2 -> hybrid dual_rescue!
+            {"status": "success", "equivalent": True},  # it3 accepted (+0.015)
+            {"status": "success", "equivalent": True},  # it4 no_improve #1
+            {"status": "success", "equivalent": True},  # it5 no_improve #2
+        ]
+        eval_seq = [
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},  # base
+            {"status": "success", "area": 97.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 97},    # it3: hw=+0.015
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+        ]
+        ctrl.optimizer = fake_opt
+        ctrl.verifier = lambda g, c, cfg=None: ver_seq.pop(0)
+        ctrl.evaluator = lambda r, cst=None: eval_seq.pop(0)
+        state = ctrl.run(self.rtl)
+        self.assertTrue(seen_fb[2].get("dual_rescue"))
+        self.assertTrue(seen_fb[2].get("fresh_explore_rtl_path"))
+        self.assertEqual(state.records[2]["decision"], "accepted")
+
+        # 2) Low-gain early stop (0 < best_hw_score < 0.025, 3 non-improving rounds -> low_gain_converged)
+        workdir2 = os.path.join(WORK, "low_gain_stop")
+        ctrl2 = Controller(
+            workdir=workdir2, case="lg", top="opt_top", design_id="t7",
+            backend="custom", max_iters=5, patience=4, log=lambda _m: None,
+        )
+        c2 = 0
+
+        def fake_opt2(current_rtl, feedback, context, history_path, backend):
+            nonlocal c2
+            c2 += 1
+            cand = os.path.join(workdir2, f"cand_{c2}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": "s",
+                "run_id": f"r{c2}", "is_mock": False, "is_duplicate": False,
+            }
+
+        eval_seq2 = [
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+            {"status": "success", "area": 98.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 98},  # hw=+0.01
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+        ]
+        ctrl2.optimizer = fake_opt2
+        ctrl2.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl2.evaluator = lambda r, cst=None: eval_seq2.pop(0)
+        state2 = ctrl2.run(self.rtl)
+        self.assertEqual(state2.stop_reason, "low_gain_converged")
+        self.assertEqual(len(state2.records), 4)
+
+    def test_duplicate_during_repair_resets_current_rtl_to_best(self):
+        workdir = os.path.join(WORK, "dup_repair_reset")
+        ctrl = Controller(
+            workdir=workdir, case="drr", top="opt_top", design_id="t8",
+            backend="custom", max_iters=3, patience=4, log=lambda _m: None,
+        )
+        seen_rtl = []
+
+        def fake_opt(current_rtl, feedback, context, history_path, backend):
+            seen_rtl.append(current_rtl)
+            idx = len(seen_rtl)
+            if idx == 2:
+                return {
+                    "status": "failed", "candidate_path": None, "strategy": "dup",
+                    "error_type": "duplicate", "duplicate_of": "r1",
+                    "is_mock": False, "is_duplicate": True,
+                }
+            cand = os.path.join(workdir, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ver_seq = [
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex1"},
+            {"status": "success", "equivalent": True},
+        ]
+        eval_seq = [
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 100},
+            {"status": "success", "area": 90.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 90},
+        ]
+        ctrl.optimizer = fake_opt
+        ctrl.verifier = lambda g, c, cfg=None: ver_seq.pop(0)
+        ctrl.evaluator = lambda r, cst=None: eval_seq.pop(0)
+        state = ctrl.run(self.rtl)
+        # it2 received broken cand_1 (repair), returned duplicate -> it3 MUST reset to best.v!
+        self.assertTrue(seen_rtl[1].endswith("cand_1.v"))
+        self.assertTrue(seen_rtl[2].endswith("best.v"))
+        self.assertEqual(state.records[2]["decision"], "accepted")
+
 
 if __name__ == "__main__":
     unittest.main()

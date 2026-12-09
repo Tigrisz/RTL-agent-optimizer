@@ -239,17 +239,17 @@ class Controller:
                     call_feedback = dict(feedback)
                     call_feedback["use_reasoner"] = True
             elif (self.backend == "custom"
-                    and best_hw_score <= 0.0
+                    and best_hw_score < 0.002
                     and no_improve >= 2
                     and not dual_rescue_done
-                    and feedback is not None
-                    and not feedback.get("repair")
-                    and not feedback.get("timing_repair")):
-                # 破零优先：前 2 轮仍未破零时启用轻量双候选并发救援（仅触发 1 次，不启 reasoner）
+                    and feedback is not None):
+                # 破零优先：前 2 轮仍未破零时无条件触发 1 次双路并发救援（repair/timing_repair 时自动切换为“定点修复+基线新探索”混合双路）
                 use_dual_rescue = True
                 dual_rescue_done = True
                 call_feedback = dict(feedback)
                 call_feedback["dual_rescue"] = True
+                if (feedback.get("repair") or feedback.get("timing_repair")) and best_path:
+                    call_feedback["fresh_explore_rtl_path"] = best_path
 
             t0 = time.time()
             tag_str = " (reasoner)" if use_reasoner else (" (dual-rescue)" if use_dual_rescue else "")
@@ -306,6 +306,9 @@ class Controller:
                 rec["reason"] = f"与 {res.get('duplicate_of') or '历史候选'} 重复"
                 state.add(rec)
                 self.log("    重复候选，跳过验证与评估")
+                current_rtl = best_path
+                consecutive_verify_fail = 0
+                consecutive_timing_repair = 0
                 no_improve += 1
                 tried.append(res.get("strategy"))
                 feedback = self._feedback(res, None, None, state, tried)
@@ -323,6 +326,9 @@ class Controller:
                 rec["reason"] = f"{res.get('error_type')}: {res.get('error_log')}"
                 state.add(rec)
                 self.log(f"    生成失败：{rec['reason']}")
+                current_rtl = best_path
+                consecutive_verify_fail = 0
+                consecutive_timing_repair = 0
                 no_improve += 1
                 feedback = self._feedback(res, None, None, state, tried)
                 if no_improve >= self.patience:
@@ -573,15 +579,18 @@ class Controller:
             if no_improve >= self.patience:
                 stop_reason = "no_improve"
                 break
-            if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
+            if is_tiny and best_hw_score > 0.0 and (no_improve >= 2 or (i >= 3 and no_improve >= 1)):
                 stop_reason = "tiny_converged"
                 break
-            # 成本感知早停：已取得显著正收益且不在修复/打磨轮，尽快收尾节省 token 与耗时
-            if (self.backend == "custom" and not repair and not timing_repair and not delay_polish
-                    and ((best_hw_score >= 0.03 and no_improve >= 2)
-                         or (best_hw_score >= 0.05 and no_improve >= 1 and (delay_polish_done or i >= 3)))):
-                stop_reason = "high_gain_converged"
-                break
+            # 非对称三档早停：未破零保留满预算死守基础分；已破零按收益分档快速收尾节省 token 与耗时
+            if self.backend == "custom" and not repair and not timing_repair and not delay_polish:
+                if ((best_hw_score >= 0.025 and no_improve >= 2)
+                        or (best_hw_score >= 0.05 and no_improve >= 1 and (delay_polish_done or i >= 3))):
+                    stop_reason = "high_gain_converged"
+                    break
+                if 0.0 < best_hw_score < 0.025 and no_improve >= 3:
+                    stop_reason = "low_gain_converged"
+                    break
 
         state.stop_reason = stop_reason
         state.save(self.workdir)
