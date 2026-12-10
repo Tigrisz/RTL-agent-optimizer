@@ -35,8 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--design-id", default="", help="设计标识，同一设计保持一致")
     p.add_argument("--case", default="",
                    help="用例名，决定 runs/<case> 目录；不传则自动推断")
-    p.add_argument("--backend", default="mock", choices=["mock", "custom"],
-                   help="传给 D 的后端：mock 不调模型，custom 真调")
+    p.add_argument("--backend", default="mock", choices=["mock", "rules", "custom"],
+                   help="mock 联调，rules 本地规则，custom 规则加真实模型")
     p.add_argument("--workdir", default="", help="产物目录，默认 runs/<用例名>")
     p.add_argument("--max-iters", type=int, default=5, help="最多迭代轮数")
     p.add_argument("--patience", type=int, default=3,
@@ -58,6 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="B 的验证方式，默认形式验证")
     p.add_argument("--verify-timeout", type=float, default=120.0,
                    help="单次验证的超时秒数")
+    p.add_argument("--induction-steps", type=int, default=None,
+                   help="覆盖 B 的时序归纳深度")
     p.add_argument("--sequential", action="store_true",
                    help="时序电路验证（有寄存器/时钟时加这个）")
     p.add_argument("--clock", default=None, help="时钟信号名（时序电路必填）")
@@ -111,6 +113,7 @@ def main(argv=None) -> int:
         "testbench": os.path.abspath(args.testbench) if args.testbench else None,
         "observed_outputs": tuple(args.observe),
         "timeout_seconds": args.verify_timeout,
+        "induction_steps": args.induction_steps,
         "extra_sources": tuple(os.path.abspath(p) for p in args.extra_source),
     }
     # 去掉没填的项，剩下的交给 B 的 from_mapping

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 from urllib.error import HTTPError
 
-from src.optimization import optimize
+from src.optimization.optimizer import optimize
 from src.optimization.optimizer import call_model, extract_rtl, source_hash, rtl_fingerprint
 
 

@@ -11,7 +11,7 @@ def main():
     parser.add_argument("--feedback", help="JSON feedback file")
     parser.add_argument("--output-dir", default="runs/optimization")
     parser.add_argument("--env-file", default=".env")
-    parser.add_argument("--backend", choices=("custom", "mock"))
+    parser.add_argument("--backend", choices=("custom", "rules", "mock"))
     parser.add_argument("--context", help="JSON design context: design_id, top, parameters, constraints")
     parser.add_argument("--history", help="Append-only JSONL history for one serial development session")
     args = parser.parse_args()

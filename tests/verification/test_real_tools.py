@@ -1,6 +1,7 @@
 """End-to-end verification tests running against real Yosys and Icarus Verilog."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ from test_support import workspace_tempdir
 
 HAS_YOSYS = shutil.which("yosys") is not None
 HAS_SIM = shutil.which("iverilog") is not None and shutil.which("vvp") is not None
-OPTI_DEMO_ROOT = Path(__file__).resolve().parents[3] / "opti_demo"
+OPTI_DEMO_ROOT = Path(os.getenv("OPTI_DEMO_ROOT", Path(__file__).resolve().parents[3] / "opti_demo"))
 
 
 @unittest.skipUnless(HAS_YOSYS, "real yosys binary is required")
@@ -249,7 +250,118 @@ class RealOptiDemoCasesTests(unittest.TestCase):
             self.assertEqual(result["status"], "failed", result)
             self.assertFalse(result["equivalent"])
             self.assertEqual(result["error_type"], "not_equivalent")
-            self.assertIn("waveform mismatch on", result["error_log"])
+            self.assertTrue(
+                "counterexample found" in result["error_log"]
+                or "waveform mismatch on" in result["error_log"],
+                result["error_log"],
+            )
+
+    @unittest.skipUnless((OPTI_DEMO_ROOT / "case" / "case6" / "rtl.v").is_file(), "official case6-8 are not present")
+    def test_case6_case7_case8_structural_rewrites_and_deep_bugs_in_pure_formal_mode(self):
+        with workspace_tempdir() as tmp:
+            # 1. case6: remove dead stack_mem[SP]=0 and rewrite EMPTY=(SP==3'd4)
+            # Previously BOTH returned unproven under equiv_induct; ABC PDR proves them!
+            c6 = OPTI_DEMO_ROOT / "case" / "case6" / "rtl.v"
+            c6_opt = tmp / "case6_opt.v"
+            c6_opt.write_text(
+                c6.read_text(encoding="utf-8")
+                .replace("stack_mem[SP] = 0;", "// skip dead clear")
+                .replace("EMPTY = SP[2];", "EMPTY = (SP == 3'd4);"),
+                encoding="utf-8",
+            )
+            res_c6_ok = verify(
+                c6,
+                c6_opt,
+                VerificationConfig(
+                    top="LIFObuffer",
+                    mode="formal",
+                    sequential=True,
+                    clock="clk",
+                    reset="Rst",
+                    reset_active_low=False,
+                    induction_steps=4,
+                    run_dir=tmp / "c6_opt",
+                ),
+            )
+            self.assertEqual(res_c6_ok["status"], "success", res_c6_ok)
+            self.assertTrue(res_c6_ok["equivalent"])
+
+            # 2. case7: stage-4 carry bug caught in pure formal mode even at default induction_steps=4
+            c7 = OPTI_DEMO_ROOT / "case" / "case7" / "rtl.v"
+            c7_bug = tmp / "case7_bug.v"
+            c7_bug.write_text(
+                c7.read_text(encoding="utf-8").replace("a4_ff3 + b4_ff3 + c3", "a4_ff3 + b4_ff3 + ~c3"),
+                encoding="utf-8",
+            )
+            res_c7_bug = verify(
+                c7,
+                c7_bug,
+                VerificationConfig(
+                    top="verified_adder_64bit",
+                    mode="formal",
+                    sequential=True,
+                    clock="clk",
+                    reset="rst_n",
+                    reset_active_low=True,
+                    induction_steps=4,
+                    run_dir=tmp / "c7_bug",
+                ),
+            )
+            self.assertEqual(res_c7_bug["status"], "failed", res_c7_bug)
+            self.assertFalse(res_c7_bug["equivalent"])
+            self.assertEqual(res_c7_bug["error_type"], "not_equivalent")
+
+            # 3. case8: register-compression rewrite proved & 8-cycle bug caught in PURE formal mode (no TB!)
+            c8 = OPTI_DEMO_ROOT / "case" / "case8" / "rtl.v"
+            c8_opt = tmp / "case8_opt.v"
+            c8_opt.write_text(
+                c8.read_text(encoding="utf-8")
+                .replace("reg [7:0] dividend_save, divisor_save;", "reg rem_sign, quot_sign;")
+                .replace("dividend_save <= 0;\n            divisor_save <= 0;", "rem_sign <= 1'b0;\n            quot_sign <= 1'b0;")
+                .replace("dividend_save <= dividend;\n            divisor_save <= divisor;", "rem_sign <= dividend[7];\n            quot_sign <= dividend[7] ^ divisor[7];")
+                .replace("dividend_save[7] ^ divisor_save[7]", "quot_sign")
+                .replace("dividend_save[7]", "rem_sign"),
+                encoding="utf-8",
+            )
+            res_c8_ok = verify(
+                c8,
+                c8_opt,
+                VerificationConfig(
+                    top="verified_radix2_div",
+                    mode="formal",
+                    sequential=True,
+                    clock="clk",
+                    reset="rst",
+                    reset_active_low=False,
+                    induction_steps=4,
+                    run_dir=tmp / "c8_opt",
+                ),
+            )
+            self.assertEqual(res_c8_ok["status"], "success", res_c8_ok)
+            self.assertTrue(res_c8_ok["equivalent"])
+
+            c8_bug = tmp / "case8_bug.v"
+            c8_bug.write_text(
+                c8.read_text(encoding="utf-8").replace("SR[0] <= CO;", "SR[0] <= ~CO;"),
+                encoding="utf-8",
+            )
+            res_c8_bug = verify(
+                c8,
+                c8_bug,
+                VerificationConfig(
+                    top="verified_radix2_div",
+                    mode="formal",
+                    sequential=True,
+                    clock="clk",
+                    reset="rst",
+                    reset_active_low=False,
+                    induction_steps=4,
+                    run_dir=tmp / "c8_bug",
+                ),
+            )
+            self.assertEqual(res_c8_bug["status"], "failed", res_c8_bug)
+            self.assertFalse(res_c8_bug["equivalent"])
+            self.assertEqual(res_c8_bug["error_type"], "not_equivalent")
 
     @unittest.skipUnless((OPTI_DEMO_ROOT / "case" / "case1" / "rtl.v").is_file(), "official 8 TA cases are not present")
     def test_case1_optimized_rewrite_bug_detection_and_cli(self):

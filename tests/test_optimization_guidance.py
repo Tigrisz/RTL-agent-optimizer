@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from src.optimization import optimize
+from src.optimization.optimizer import optimize
 from src.optimization.feedback import performance_summary
 from src.optimization.optimizer import extract_candidate, select_strategy
 from src.optimization.structures import opportunities

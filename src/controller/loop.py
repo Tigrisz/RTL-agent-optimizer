@@ -87,6 +87,7 @@ class Controller:
         parameters = parameters or {}
         constraints = dict(constraints or {"delay_limit": None,
                                            "delay_unit": None})
+        constraints.setdefault("top", self.top)
         has_timing_limit = constraints.get("delay_limit") is not None
         delay_unit = constraints.get("delay_unit")
         started = time.time()
@@ -227,8 +228,11 @@ class Controller:
             if self.verifier is not None:
                 try:
                     if self._verifier_takes_config:
+                        iteration_verify_cfg = dict(verify_cfg)
+                        log_root = iteration_verify_cfg.get("run_dir") or os.path.join(self.workdir, "verification")
+                        iteration_verify_cfg["run_dir"] = os.path.join(log_root, f"iter_{i:03d}")
                         ver = self.verifier(baseline_path, res["candidate_path"],
-                                            verify_cfg)
+                                            iteration_verify_cfg)
                     else:
                         ver = self.verifier(baseline_path, res["candidate_path"])
                 except Exception as exc:  # noqa: BLE001

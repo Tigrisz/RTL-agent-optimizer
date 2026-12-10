@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from . import optimize
+from .optimizer import optimize
 
 
 def run_demo(demo_root, output_dir, *, backend="mock", env_file=".env"):

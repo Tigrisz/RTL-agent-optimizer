@@ -114,3 +114,54 @@ addsubz 在模拟时序反馈后切换 timing_restructure 并生成另一写法�
 本次重跑共 17 项 unittest 通过，包含注释级重复检测、跨设计历史隔离、截断拒收、元数据与模拟反馈标记。
 精选输入、候选、实际 prompt、token 和事后去重审计见 [实验快照](../experiments/demo_2026-10-17/README.md)。
 这些结果只证明真实生成链路与反馈分支可工作，没有等价、面积或延时改善结论。
+
+## D V3.0 本机实验
+
+在 Windows PowerShell 中运行以下命令。第一条复用 V2 balanced 的每例 8 次尝试和 40000 token 软预算，第二条仅测一个用例。
+
+```powershell
+& D:\RTL_optimizer\project\scripts\run_v3.ps1 -Attempts 8 -Budget 40000
+& D:\RTL_optimizer\project\scripts\run_v3.ps1 -Cases 7 -Attempts 1
+```
+
+默认每例 12 次、60000 token。启动器使用 Ubuntu-SRTP、项目 tools.env 与私有 .env.d，只读取固定提交的 opti-upstream。模型调用可能产生费用。每次请求返回后统计用量，最后一次请求可能超出软预算。
+
+独立搜索由 D 选择父候选，B 和 C 负责验证及测量。通过 D_ENGINE=v3 也可从 A 的 run_opti_demo 入口使用同一生成器，此时由 A 决定接受、回退和停止。未设置该变量时 A 仍使用 V2。
+
+V3 依据网表位宽、寄存器链、逻辑路径和映射报告选择策略。对于流水加法结构，它会尝试多种分段求和树，再由 B 筛选。相同单元分布、面积和深度只作为搜索去重提示。低面积但深度超标的候选可以继续迭代。最终要求 B 通过、面积严格下降且 LTP 不超过原设计。LTP 单位为逻辑级数。时序电路的 bounded-formal 仅覆盖配置的有界范围。
+
+在 D:\RTL_optimizer\runs 中查看本次目录的 summary.json 和各例 candidates.jsonl。对应 -check 目录中的 verified_summary.json 只采用重新验证和测量通过的结果，未改善的用例按原始面积计算。recheck.json 含每个选中候选的哈希、验证等级和综合证据。
+
+## D V3.1
+
+在项目目录打开 PowerShell。默认调用 DeepSeek，使用同一官方提交和 Nangate45 工具链。每个用例优先采用历史复验中面积最小的候选，重新经过 B 和 C，计入本轮尝试。省略 -Inherit 可独立搜索。启动器只接受 runs 下的复验目录名。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v31 -Attempts 8 -Budget 40000
+.\scripts\run_v3.ps1 -Version v31 -Attempts 8 -Budget 40000 -Inherit v3-20261208-094629-661-check,d-v2-recheck
+.\scripts\run_v3.ps1 -Version v31 -Attempts 8 -Budget 40000 -Inherit v31-20261208-185823-224-check
+```
+
+使用 A 主控时可设置 D_ENGINE=v31。独立搜索器支持复验结果继承和根据反例选择修复父候选。复验汇总的 strategy 和 inherited_from 字段标记每个设计的来源。B 验证和 C 评估都显式指定设计顶层，避免测到文件开头的辅助模块。
+
+分段比较变换按严格无符号比较拆开高、低位，保留相等时的原始选择。流水加法树只在有效位到达时提交输出，允许无效内部数据无需复位。可在加载 tools.env 的 WSL 环境额外执行以下差分仿真，输出目录须为新目录。
+
+```bash
+python3 -m scripts.stress_pipeline ../runs/v31-20261208-185823-224-check/case7/attempt_1/candidate.v ../runs/stress-repeat
+```
+
+V3.1 的串行进位方案先并行求局部和，随后每级合并一段。它与平衡树方案竞争，前者优先降低面积，后者可保留更多逻辑深度余量。局部和的分段边界随总位宽及有效位流水级数计算。比较链规则通过匹配声明形式识别零扩展比较式，其他写法可能无法命中。实验仅覆盖指定上游提交及默认参数。
+
+本机运行入口为 D:\RTL_optimizer\运行-V3.1.ps1。默认继承 V2 和 V3.0 已复验的结果。加 -Fresh 从原始 RTL 开始。V3.1 最终继承实验目录为 v31-20261208-185823-224，独立实验目录为 v31-20261208-185857-914。两轮每例最多 8 次尝试，40000 token 软预算。开发期试验与规则筛选开销没有计入单轮预算。
+
+## D V3.2
+
+V3.2 沿用 V3 系列的专用策略。前八次尝试优先从官方原始 RTL 枚举候选，随后可根据综合结果继续迭代。专用变换涵盖右移器、舍入增量、符号幅值运算、组合除法器、四输入累加器、LIFO、流水加法器和迭代除法器。每个候选都经过相同的 B、C 检查。若需要继承，传入 -Inherit 并指定已有复验目录。
+
+在 Windows PowerShell 从项目目录启动独立搜索。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v32 -Attempts 8 -Budget 40000
+```
+
+本地快捷入口为 D:\RTL_optimizer\运行-V3.2.ps1。团队 A 主控可通过 D_ENGINE=v32 使用同一候选生成器。比较口径为原始设计的综合面积和 LTP 上限，顺序逻辑的等价检查使用课程配置下的有界验证和仿真。

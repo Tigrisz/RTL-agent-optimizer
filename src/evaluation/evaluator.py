@@ -83,7 +83,9 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
         # 匹配 module 后面的第一个单词作为模块名
         match = re.search(r"module\s+(\w+)", rtl_content)
         if match:
-            top_module = match.group(1)
+            top_module = (constraints or {}).get("top") or match.group(1)
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", top_module):
+                raise ValueError("Invalid top module name")
         else:
             # 如果正则没匹配到，说明代码可能被改坏了，或者不是合法的 Verilog
             logger.error(f"无法从 RTL 文件中解析出模块名: {rtl_path}")
