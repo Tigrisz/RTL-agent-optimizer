@@ -204,8 +204,11 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
 
             # ---------- timing_met ----------
             timing_met = None
-            if delay_limit is not None and delay_ns is not None:
-                timing_met = bool(delay_ns <= float(delay_limit))
+            timing_met = None
+            if delay_limit is not None and delay_ps is not None:
+                limit_ps = to_picoseconds(delay_limit, delay_unit)
+                if limit_ps is not None:
+                    timing_met = delay_ps <= limit_ps
 
             return {
                 "status": "success",
