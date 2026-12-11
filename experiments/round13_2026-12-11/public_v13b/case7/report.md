@@ -1,0 +1,17 @@
+# RTL 优化运行报告
+
+- 用例：`case7`  顶层：`verified_adder_64bit`  设计标识：`verified_adder_64bit`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 0.8903 ns
+- 模型用量：调用 4 次，输入 21493 / 输出 15703 / 合计 37196 token
+
+- 基线：{'rtl': 'benchmarks/public/opti_cases/case7/rtl.v', 'evaluate': {'status': 'success', 'area': 2470.608, 'area_unit': 'um^2', 'delay': 0.6595, 'delay_unit': 'ns', 'abc_delay_ps': 659.53, 'delay_ltp': 33, 'critical_path': {'start': 'a2_ff1 [0]', 'end': '$auto$alumacc.cc:578:replace_alu$977.CO [15]', 'length': 33}, 'timing_met': True, 'cell_count': 865, 'cell_area': {'DFFR_X1': 1915.2, 'XNOR2_X1': 92.568, 'MUX2_X1': 76.342, 'NAND2_X1': 75.81, 'OAI21_X1': 74.48, 'AOI21_X1': 65.968, 'NOR2_X1': 45.486, 'AND2_X1': 34.048, 'XOR2_X1': 30.324, 'OR2_X1': 20.216, 'INV_X1': 18.62, 'OAI22_X1': 6.65, 'AND3_X1': 5.32, 'NOR3_X1': 3.192, 'AOI211_X1': 2.66, 'AOI22_X1': 2.66, 'NAND3_X1': 1.064}, 'seq_area': 1915.2, 'seq_area_ratio': 0.7752, 'report_path': 'runs/full_v13b_2026-12-11/case7/eval_reports/rtl_1796975481802.log', 'error_type': None, 'error_log': None, 'runtime': 0.19}}
+- 最优：{'rtl': 'runs/full_v13b_2026-12-11/case7/best.v', 'source': '14dd6648a4b34c52a625c07a6444a6c8', 'evaluate': {'status': 'success', 'area': 2072.938, 'area_unit': 'um^2', 'delay': 0.5628, 'delay_unit': 'ns', 'abc_delay_ps': 562.77, 'delay_ltp': 31, 'critical_path': {'start': 'adda [17]', 'end': 'p2 [16]', 'length': 31}, 'timing_met': True, 'cell_count': 775, 'cell_area': {'DFFR_X1': 1436.4, 'XNOR2_X1': 167.58, 'XOR2_X1': 103.74, 'MUX2_X1': 100.548, 'AOI21_X1': 48.944, 'NAND2_X1': 46.284, 'NOR2_X1': 37.506, 'AND2_X1': 35.112, 'OAI21_X1': 24.472, 'OR2_X1': 18.088, 'NAND3_X1': 14.896, 'INV_X1': 11.704, 'OAI22_X1': 9.31, 'AOI211_X1': 7.98, 'AND3_X1': 3.99, 'OAI211_X1': 3.99, 'AOI22_X1': 1.33, 'NOR3_X1': 1.064}, 'seq_area': 1436.4, 'seq_area_ratio': 0.6929, 'report_path': 'runs/full_v13b_2026-12-11/case7/eval_reports/candidate_1796975498878.log', 'error_type': None, 'error_log': None, 'runtime': 0.22}, 'iteration': 2, 'hw_score': 0.124468}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | d495e60f735344e49b8e0ef24e19f928 | Precompute widened (W+1)-bit partial sums a_k+b_k before the delay chains, replacing paired operand FFs with single sum FFs while preserving latency, enable, and reset semantics. | success | 否 | 否 | success | 2054.85 | 0.648 | +0.0894 | accepted | 综合收益提升至 +0.0894（面积 2054.85，延时 0.648） |
+| 2 | 14dd6648a4b34c52a625c07a6444a6c8 | Replace the 16-bit stage-1 add with a parallel 2-segment carry-select adder to shorten the critical path while keeping all pipeline/FF structure intact. | success | 否 | 否 | success | 2072.938 | 0.5628 | +0.1245 | accepted | 综合收益提升至 +0.1245（面积 2072.938，延时 0.5628） |
+| 3 | - | Replace four separate partial-sum carry-propagation stages with a single merged carry-save accumulation tree feeding one final carry-select adder, and narrow delay registers by sharing the precomputed sums. | failed | 否 | 是 | - | None | None | - | duplicate | 与 14dd6648a4b34c52a625c07a6444a6c8 重复 |
+| 4 | 1b0e3960fa0a457db53d873c1b3e417c | Replace split wide carry-select adder with a single balanced carry-lookahead-style adder on the low stage to shorten the critical path, and factor the four stage enables into a shared registered enable used by all stage adders while preserving reset priority and per-stage write timing. | success | 否 | 否 | success | 2054.85 | 0.648 | +0.0894 | rejected_metric | 综合收益 +0.0894 未优于当前最优 +0.1245 |

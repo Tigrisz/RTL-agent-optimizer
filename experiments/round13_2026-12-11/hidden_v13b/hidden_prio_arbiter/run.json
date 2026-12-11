@@ -1,0 +1,253 @@
+{
+  "case": "hidden_prio_arbiter",
+  "top": "hidden_prio_arbiter",
+  "design_id": "hidden_prio_arbiter",
+  "backend": "custom",
+  "constraints": {
+    "delay_limit": 0.2924,
+    "delay_unit": "ns"
+  },
+  "usage_total": {
+    "prompt_tokens": 5782,
+    "completion_tokens": 2516,
+    "total_tokens": 8298
+  },
+  "model_calls": 4,
+  "stop_reason": "high_gain_converged",
+  "has_mock": false,
+  "baseline": {
+    "rtl": "experiments/round13_2026-12-11/hidden_benchmarks/hidden_prio_arbiter.v",
+    "evaluate": {
+      "status": "success",
+      "area": 36.974,
+      "area_unit": "um^2",
+      "delay": 0.2166,
+      "delay_unit": "ns",
+      "abc_delay_ps": 216.62,
+      "delay_ltp": 6,
+      "critical_path": {
+        "start": "req_i [7]",
+        "end": "idx_o [0]",
+        "length": 6
+      },
+      "timing_met": true,
+      "cell_count": 40,
+      "cell_area": {
+        "NOR2_X1": 7.98,
+        "INV_X1": 5.852,
+        "AOI211_X1": 5.32,
+        "OAI22_X1": 5.32,
+        "NOR4_X1": 2.66,
+        "OR3_X1": 2.66,
+        "OR2_X1": 2.128,
+        "NAND2_X1": 1.596,
+        "AOI22_X1": 1.33,
+        "NAND3_X1": 1.064,
+        "NOR3_X1": 1.064
+      },
+      "seq_area": 0.0,
+      "seq_area_ratio": 0.0,
+      "report_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/eval_reports/hidden_prio_arbiter_1796976201664.log",
+      "error_type": null,
+      "error_log": null,
+      "runtime": 0.14
+    }
+  },
+  "best": {
+    "rtl": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/best.v",
+    "source": "de78cdfd921249109cc1cc3a139d0ce9",
+    "evaluate": {
+      "status": "success",
+      "area": 33.782,
+      "area_unit": "um^2",
+      "delay": 0.225,
+      "delay_unit": "ns",
+      "abc_delay_ps": 225.01,
+      "delay_ltp": 8,
+      "critical_path": {
+        "start": "req_i [1]",
+        "end": "idx_o [1]",
+        "length": 8
+      },
+      "timing_met": true,
+      "cell_count": 34,
+      "cell_area": {
+        "INV_X1": 6.384,
+        "AOI211_X1": 3.99,
+        "AND2_X1": 3.192,
+        "AND4_X1": 3.192,
+        "OR4_X1": 3.192,
+        "AND3_X1": 2.66,
+        "AOI22_X1": 2.66,
+        "NAND2_X1": 2.394,
+        "AOI222_X1": 2.128,
+        "NOR3_X1": 2.128,
+        "NAND3_X1": 1.064,
+        "NOR2_X1": 0.798
+      },
+      "seq_area": 0.0,
+      "seq_area_ratio": 0.0,
+      "report_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/eval_reports/candidate_1796976205838.log",
+      "error_type": null,
+      "error_log": null,
+      "runtime": 0.14
+    },
+    "iteration": 1,
+    "hw_score": 0.031531
+  },
+  "records": [
+    {
+      "iteration": 1,
+      "run_id": "de78cdfd921249109cc1cc3a139d0ce9",
+      "candidate_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/de78cdfd921249109cc1cc3a139d0ce9/candidate.v",
+      "strategy": "Replace priority if-else chain with parallel prefix low-bit computation and one-hot decode to shorten critical path.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 814,
+        "completion_tokens": 661,
+        "total_tokens": 1475,
+        "prompt_tokens_details": {
+          "cached_tokens": 640
+        },
+        "prompt_cache_hit_tokens": 640,
+        "prompt_cache_miss_tokens": 174
+      },
+      "elapsed_s": 3.73,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 33.782,
+      "delay": 0.225,
+      "delay_unit": "ns",
+      "delay_ltp": 8,
+      "timing_met": true,
+      "hw_score": 0.031531,
+      "used_reasoner": false,
+      "decision": "accepted",
+      "reason": "综合收益提升至 +0.0315（面积 33.782，延时 0.225）"
+    },
+    {
+      "iteration": 2,
+      "run_id": "eb228f0f355d4123802580e224a8a35f",
+      "candidate_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/eb228f0f355d4123802580e224a8a35f/candidate.v",
+      "strategy": "Replace deep priority chain with balanced binary-tree lowest-set-bit selection using shared prefix subexpressions.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 1208,
+        "completion_tokens": 578,
+        "total_tokens": 1786,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 1208
+      },
+      "elapsed_s": 5.15,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 31.388,
+      "delay": 0.2684,
+      "delay_unit": "ns",
+      "delay_ltp": 10,
+      "timing_met": true,
+      "hw_score": 0.003794,
+      "used_reasoner": false,
+      "decision": "rejected_metric",
+      "reason": "综合收益 +0.0038 未优于当前最优 +0.0315"
+    },
+    {
+      "iteration": 3,
+      "run_id": "c5c3cf35c4824a6f91cb3c47949b549c",
+      "candidate_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/c5c3cf35c4824a6f91cb3c47949b549c/candidate.v",
+      "strategy": "Parallel prefix with balanced binary index decode using disjoint bit-pair selects to shorten idx_o critical path.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 1806,
+        "completion_tokens": 699,
+        "total_tokens": 2505,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 1806
+      },
+      "elapsed_s": 4.12,
+      "verify_status": "failed",
+      "equivalent": false,
+      "verify_method": "yosys-formal",
+      "proof_level": null,
+      "verify_error_type": "not_equivalent",
+      "verify_error_log": "counterexample found: gate_any_o=1(0x1), gate_gnt_o=64(0x40), gate_idx_o=5(0x5), gold_any_o=1(0x1), gold_gnt_o=64(0x40), gold_idx_o=6(0x6), in_mask_i=0(0x0), in_req_i=64(0x40)",
+      "eval_status": null,
+      "eval_error_log": null,
+      "area": null,
+      "delay": null,
+      "delay_unit": "ns",
+      "delay_ltp": null,
+      "timing_met": null,
+      "hw_score": null,
+      "used_reasoner": false,
+      "decision": "rejected_verify",
+      "reason": "not_equivalent: counterexample found: gate_any_o=1(0x1), gate_gnt_o=64(0x40)",
+      "repair_round": 1
+    },
+    {
+      "iteration": 4,
+      "run_id": "10f0391461494f7eaed39ead9f5fe686",
+      "candidate_path": "runs/hidden_v13b_2026-12-11/hidden_prio_arbiter/10f0391461494f7eaed39ead9f5fe686/candidate.v",
+      "strategy": "Compute one-hot grant via prefix AND, then derive idx with a balanced OR-reduction tree instead of the buggy conditional mux decode.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 1954,
+        "completion_tokens": 578,
+        "total_tokens": 2532,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "prompt_cache_hit_tokens": 0,
+        "prompt_cache_miss_tokens": 1954
+      },
+      "elapsed_s": 5.42,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 33.782,
+      "delay": 0.2523,
+      "delay_unit": "ns",
+      "delay_ltp": 7,
+      "timing_met": true,
+      "hw_score": -0.006281,
+      "used_reasoner": false,
+      "decision": "rejected_metric",
+      "reason": "综合收益 -0.0063 未优于当前最优 +0.0315"
+    }
+  ]
+}

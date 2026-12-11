@@ -1,0 +1,15 @@
+# RTL 优化运行报告
+
+- 用例：`hidden_seq_alu_pipe`  顶层：`hidden_seq_alu_pipe`  设计标识：`hidden_seq_alu_pipe`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 0.8802 ns
+- 模型用量：调用 2 次，输入 8293 / 输出 4765 / 合计 13058 token
+
+- 基线：{'rtl': 'experiments/round13_2026-12-11/hidden_benchmarks/hidden_seq_alu_pipe.v', 'evaluate': {'status': 'success', 'area': 1195.138, 'area_unit': 'um^2', 'delay': 0.652, 'delay_unit': 'ns', 'abc_delay_ps': 652.03, 'delay_ltp': 39, 'critical_path': {'start': 'a_hi_ff2 [0]', 'end': '$experiments/round13_2026-12-11/hidden_benchmarks/hidden_seq_alu_pipe.v:86$eq$781_Y', 'length': 39}, 'timing_met': True, 'cell_count': 530, 'cell_area': {'DFFR_X1': 744.8, 'MUX2_X1': 107.996, 'XNOR2_X1': 71.82, 'AOI21_X1': 47.88, 'OAI21_X1': 41.496, 'NOR2_X1': 35.112, 'NAND2_X1': 31.92, 'XOR2_X1': 30.324, 'INV_X1': 28.728, 'AND2_X1': 13.832, 'OAI211_X1': 9.31, 'NOR4_X1': 7.98, 'NAND3_X1': 7.448, 'NOR3_X1': 3.192, 'AOI211_X1': 2.66, 'NAND4_X1': 2.66, 'OR2_X1': 2.128, 'OAI33_X1': 1.862, 'AND3_X1': 1.33, 'AOI22_X1': 1.33, 'OAI22_X1': 1.33}, 'seq_area': 744.8, 'seq_area_ratio': 0.6232, 'report_path': 'runs/hidden_v13b_2026-12-11/hidden_seq_alu_pipe/eval_reports/hidden_seq_alu_pipe_1796976221704.log', 'error_type': None, 'error_log': None, 'runtime': 0.2}}
+- 最优：{'rtl': 'runs/hidden_v13b_2026-12-11/hidden_seq_alu_pipe/best.v', 'source': 'bdd9a9fef7db4d5cb8edf6e1c34c258a', 'evaluate': {'status': 'success', 'area': 1045.912, 'area_unit': 'um^2', 'delay': 0.6424, 'delay_unit': 'ns', 'abc_delay_ps': 642.42, 'delay_ltp': 31, 'critical_path': {'start': 'op_i [0]', 'end': '$auto$alumacc.cc:578:replace_alu$896.Y [15]', 'length': 31}, 'timing_met': True, 'cell_count': 505, 'cell_area': {'DFFR_X1': 574.56, 'MUX2_X1': 85.652, 'XOR2_X1': 78.204, 'XNOR2_X1': 65.436, 'OAI21_X1': 40.432, 'NAND2_X1': 39.9, 'AOI21_X1': 38.304, 'NOR2_X1': 29.526, 'AND2_X1': 22.344, 'INV_X1': 18.62, 'OR2_X1': 10.64, 'NAND3_X1': 9.576, 'NAND4_X1': 6.65, 'NOR4_X1': 6.65, 'OAI211_X1': 5.32, 'NOR3_X1': 4.256, 'AOI22_X1': 2.66, 'AOI221_X1': 1.596, 'OAI221_X1': 1.596, 'AND3_X1': 1.33, 'AOI211_X1': 1.33, 'OAI22_X1': 1.33}, 'seq_area': 574.56, 'seq_area_ratio': 0.5493, 'report_path': 'runs/hidden_v13b_2026-12-11/hidden_seq_alu_pipe/eval_reports/candidate_1796976243198.log', 'error_type': None, 'error_log': None, 'runtime': 0.2}, 'iteration': 1, 'hw_score': 0.066848}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | bdd9a9fef7db4d5cb8edf6e1c34c258a | Merge upper-half operand delay chains into precomputed 17-bit partial-sum registers and compress tag_s2 to 1-bit tag MSB, preserving cycle latency. | success | 否 | 否 | success | 1045.912 | 0.6424 | +0.0668 | accepted | 综合收益提升至 +0.0668（面积 1045.912，延时 0.6424） |
+| 2 | c0ab427a05684441bf1e0bca1a0614c2 | Parallel 2-segment carry-select on the 16-bit low/high add paths to shorten the carry chain through the 17-bit hi adder. | success | 否 | 否 | success | 988.456 | 1.0305 | -0.0877 | rejected_timing | 延时 1.0305 超过设定上限 |

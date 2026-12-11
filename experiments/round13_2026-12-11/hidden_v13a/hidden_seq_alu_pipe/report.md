@@ -1,0 +1,15 @@
+# RTL 优化运行报告
+
+- 用例：`hidden_seq_alu_pipe`  顶层：`hidden_seq_alu_pipe`  设计标识：`hidden_seq_alu_pipe`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 0.8802 ns
+- 模型用量：调用 2 次，输入 8415 / 输出 5064 / 合计 13479 token
+
+- 基线：{'rtl': 'experiments/round13_2026-12-11/hidden_benchmarks/hidden_seq_alu_pipe.v', 'evaluate': {'status': 'success', 'area': 1195.138, 'area_unit': 'um^2', 'delay': 0.652, 'delay_unit': 'ns', 'abc_delay_ps': 652.03, 'delay_ltp': 39, 'critical_path': {'start': 'a_hi_ff2 [0]', 'end': '$experiments/round13_2026-12-11/hidden_benchmarks/hidden_seq_alu_pipe.v:86$eq$781_Y', 'length': 39}, 'timing_met': True, 'cell_count': 530, 'cell_area': {'DFFR_X1': 744.8, 'MUX2_X1': 107.996, 'XNOR2_X1': 71.82, 'AOI21_X1': 47.88, 'OAI21_X1': 41.496, 'NOR2_X1': 35.112, 'NAND2_X1': 31.92, 'XOR2_X1': 30.324, 'INV_X1': 28.728, 'AND2_X1': 13.832, 'OAI211_X1': 9.31, 'NOR4_X1': 7.98, 'NAND3_X1': 7.448, 'NOR3_X1': 3.192, 'AOI211_X1': 2.66, 'NAND4_X1': 2.66, 'OR2_X1': 2.128, 'OAI33_X1': 1.862, 'AND3_X1': 1.33, 'AOI22_X1': 1.33, 'OAI22_X1': 1.33}, 'seq_area': 744.8, 'seq_area_ratio': 0.6232, 'report_path': 'runs/hidden_v13a_2026-12-11/hidden_seq_alu_pipe/eval_reports/hidden_seq_alu_pipe_1796975917357.log', 'error_type': None, 'error_log': None, 'runtime': 0.21}}
+- 最优：{'rtl': 'runs/hidden_v13a_2026-12-11/hidden_seq_alu_pipe/best.v', 'source': 'f87171b3025a46c0943bcf059a26c461', 'evaluate': {'status': 'success', 'area': 1045.912, 'area_unit': 'um^2', 'delay': 0.6424, 'delay_unit': 'ns', 'abc_delay_ps': 642.42, 'delay_ltp': 31, 'critical_path': {'start': 'op_i [0]', 'end': '$auto$alumacc.cc:578:replace_alu$896.Y [15]', 'length': 31}, 'timing_met': True, 'cell_count': 506, 'cell_area': {'DFFR_X1': 574.56, 'MUX2_X1': 83.79, 'XOR2_X1': 76.608, 'XNOR2_X1': 67.032, 'AOI21_X1': 40.432, 'OAI21_X1': 38.304, 'NAND2_X1': 37.506, 'NOR2_X1': 32.718, 'AND2_X1': 22.344, 'INV_X1': 18.62, 'OR2_X1': 10.64, 'NAND3_X1': 9.576, 'NAND4_X1': 6.65, 'NOR4_X1': 6.65, 'NOR3_X1': 5.32, 'OAI211_X1': 5.32, 'AOI22_X1': 2.66, 'AOI221_X1': 1.596, 'OAI221_X1': 1.596, 'AND3_X1': 1.33, 'AOI211_X1': 1.33, 'OAI22_X1': 1.33}, 'seq_area': 574.56, 'seq_area_ratio': 0.5493, 'report_path': 'runs/hidden_v13a_2026-12-11/hidden_seq_alu_pipe/eval_reports/candidate_1796975933930.log', 'error_type': None, 'error_log': None, 'runtime': 0.19}, 'iteration': 1, 'hw_score': 0.066848}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | f87171b3025a46c0943bcf059a26c461 | Precompute widened partial sums in stage 1 to replace paired operand delay chains with a single sum delay chain, cutting FF area while preserving latency and semantics. | success | 否 | 否 | success | 1045.912 | 0.6424 | +0.0668 | accepted | 综合收益提升至 +0.0668（面积 1045.912，延时 0.6424） |
+| 2 | 65586d165c45492983c4bca7fa976ef8 | Replace the 16-bit low-half add/sub with a parallel 2-segment carry-select (L=8,H=8) to shorten the critical path while preserving exact arithmetic and pipeline timing. | success | 否 | 否 | success | 1008.14 | 0.6902 | +0.0607 | rejected_metric | 综合收益 +0.0607 未优于当前最优 +0.0668 |

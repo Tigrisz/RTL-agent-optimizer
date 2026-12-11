@@ -1,0 +1,17 @@
+# RTL 优化运行报告
+
+- 用例：`case4`  顶层：`div_16bit`  设计标识：`div_16bit`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 4.3092 ns
+- 模型用量：调用 4 次，输入 9632 / 输出 5352 / 合计 14984 token
+
+- 基线：{'rtl': 'benchmarks/public/opti_cases/case4/rtl.v', 'evaluate': {'status': 'success', 'area': 784.7, 'area_unit': 'um^2', 'delay': 3.192, 'delay_unit': 'ns', 'abc_delay_ps': 3191.99, 'delay_ltp': 117, 'critical_path': {'start': 'B [1]', 'end': 'odd [7]', 'length': 117}, 'timing_met': True, 'cell_count': 686, 'cell_area': {'XNOR2_X1': 129.276, 'MUX2_X1': 87.514, 'NOR2_X1': 71.82, 'AOI21_X1': 71.288, 'NAND2_X1': 61.446, 'OAI21_X1': 60.648, 'AOI211_X1': 31.92, 'INV_X1': 29.792, 'AND2_X1': 27.664, 'OAI211_X1': 26.6, 'OR2_X1': 25.536, 'XOR2_X1': 25.536, 'AOI22_X1': 22.61, 'NOR3_X1': 18.088, 'AOI221_X1': 17.556, 'NAND3_X1': 15.96, 'OAI22_X1': 15.96, 'OAI221_X1': 14.364, 'OAI33_X1': 7.448, 'AND3_X1': 6.65, 'AOI222_X1': 4.256, 'NAND4_X1': 3.99, 'NOR4_X1': 3.99, 'OR3_X1': 2.66, 'OAI222_X1': 2.128}, 'seq_area': 0.0, 'seq_area_ratio': 0.0, 'report_path': 'runs/full_v13b_2026-12-11/case4/eval_reports/rtl_1796975441334.log', 'error_type': None, 'error_log': None, 'runtime': 0.26}}
+- 最优：{'rtl': 'runs/full_v13b_2026-12-11/case4/best.v', 'source': '249630afbeb9472abf2923ab2c0b89d0', 'evaluate': {'status': 'success', 'area': 711.018, 'area_unit': 'um^2', 'delay': 3.2471, 'delay_unit': 'ns', 'abc_delay_ps': 3247.06, 'delay_ltp': 104, 'critical_path': {'start': 'B [1]', 'end': 'odd [7]', 'length': 104}, 'timing_met': True, 'cell_count': 607, 'cell_area': {'XNOR2_X1': 154.812, 'MUX2_X1': 68.894, 'AOI21_X1': 65.968, 'OAI21_X1': 52.136, 'NOR2_X1': 48.678, 'NAND2_X1': 47.88, 'XOR2_X1': 41.496, 'INV_X1': 32.984, 'OR2_X1': 27.664, 'AND2_X1': 22.344, 'AOI22_X1': 17.29, 'OAI22_X1': 15.96, 'AOI211_X1': 14.63, 'NAND3_X1': 13.832, 'AOI222_X1': 12.768, 'AND3_X1': 11.97, 'OAI221_X1': 11.172, 'NOR3_X1': 10.64, 'OAI222_X1': 10.64, 'OR3_X1': 7.98, 'OAI211_X1': 6.65, 'OAI33_X1': 5.586, 'AOI221_X1': 4.788, 'NAND4_X1': 2.66, 'OR4_X1': 1.596}, 'seq_area': 0.0, 'seq_area_ratio': 0.0, 'report_path': 'runs/full_v13b_2026-12-11/case4/eval_reports/candidate_1796975451523.log', 'error_type': None, 'error_log': None, 'runtime': 0.27}, 'iteration': 2, 'hw_score': 0.041771}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | d145f4882b7f449e86d17192d7635509 | Share precomputed ~B/+1 and parallel compare-subtract across all 8 stages; keep strict '<' tie semantics on initial stage. | success | 否 | 否 | success | 788.158 | 3.3476 | -0.0168 | rejected_metric | 综合收益 -0.0168 未优于当前最优 +0.0000 |
+| 2 | 249630afbeb9472abf2923ab2c0b89d0 | Precompute ~B and +1 once, replace each strict-compare-then-subtract with parallel carry-out compare and shared subtract, removing serialized OR-reduction and duplicate subtractors. | success | 否 | 否 | success | 711.018 | 3.2471 | +0.0418 | accepted | 综合收益提升至 +0.0418（面积 711.018，延时 3.2471） |
+| 3 | 0ce79734436245808736f8463eb33ca3 | Replace per-stage ripple compare+conditional subtract with a unified compare-via-add and shared negB subtract, using zero-sum anticipation for the nonzero check to cut mux/adder area. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found: ga |
+| 4 | bcb3b9ec4035478a976c388f58071509 | Fix b_nonzero zero-detection using correct zero-sum anticipation on b_reg, preserving all other structure. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found: ga |

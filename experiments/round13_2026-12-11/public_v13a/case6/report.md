@@ -1,0 +1,18 @@
+# RTL 优化运行报告
+
+- 用例：`case6`  顶层：`LIFObuffer`  设计标识：`LIFObuffer`
+- 候选生成后端：`custom`
+- 停止原因：`max_iters`
+- 延时约束：≤ 0.3387 ns
+- 模型用量：调用 5 次，输入 7243 / 输出 2500 / 合计 9743 token
+
+- 基线：{'rtl': 'benchmarks/public/opti_cases/case6/rtl.v', 'evaluate': {'status': 'success', 'area': 226.1, 'area_unit': 'um^2', 'delay': 0.2509, 'delay_unit': 'ns', 'abc_delay_ps': 250.9, 'delay_ltp': 10, 'critical_path': {'start': 'SP [0]', 'end': '$abc$2137$auto$simple.cc:230:make_patterns_logic$1652', 'length': 10}, 'timing_met': True, 'cell_count': 119, 'cell_area': {'DFF_X1': 113.05, 'MUX2_X1': 33.516, 'OAI21_X1': 11.704, 'NAND2_X1': 11.172, 'AOI21_X1': 8.512, 'AOI222_X1': 8.512, 'AND2_X1': 6.384, 'AND3_X1': 5.32, 'OAI22_X1': 5.32, 'NOR2_X1': 4.788, 'INV_X1': 4.256, 'NOR3_X1': 3.192, 'XNOR2_X1': 3.192, 'OAI211_X1': 2.66, 'OR2_X1': 2.128, 'AOI211_X1': 1.33, 'NAND3_X1': 1.064}, 'seq_area': 113.05, 'seq_area_ratio': 0.5, 'report_path': 'runs/full_v13a_2026-12-11/case6/eval_reports/rtl_1796975349570.log', 'error_type': None, 'error_log': None, 'runtime': 0.18}}
+- 最优：{'rtl': 'runs/full_v13a_2026-12-11/case6/best.v', 'source': 'b05cb5f9b0c44b15b6cd93cfb4377e67', 'evaluate': {'status': 'success', 'area': 222.642, 'area_unit': 'um^2', 'delay': 0.2176, 'delay_unit': 'ns', 'abc_delay_ps': 217.64, 'delay_ltp': 9, 'critical_path': {'start': 'SP [0]', 'end': '$abc$1598$auto$simple.cc:230:make_patterns_logic$1205', 'length': 9}, 'timing_met': True, 'cell_count': 118, 'cell_area': {'DFF_X1': 113.05, 'MUX2_X1': 33.516, 'NAND3_X1': 15.96, 'OAI22_X1': 6.65, 'AND4_X1': 6.384, 'NAND2_X1': 6.384, 'INV_X1': 5.852, 'NOR2_X1': 5.586, 'AND2_X1': 5.32, 'AOI21_X1': 4.256, 'OAI21_X1': 4.256, 'AOI211_X1': 3.99, 'OAI211_X1': 2.66, 'NOR3_X1': 2.128, 'OR2_X1': 2.128, 'OR4_X1': 1.596, 'XNOR2_X1': 1.596, 'AOI22_X1': 1.33}, 'seq_area': 113.05, 'seq_area_ratio': 0.5078, 'report_path': 'runs/full_v13a_2026-12-11/case6/eval_reports/candidate_1796975364749.log', 'error_type': None, 'error_log': None, 'runtime': 0.18}, 'iteration': 5, 'hw_score': 0.047464}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 083a9bf2e6704f859020c8bcb4b30545 | Remove unobservable clear-on-pop memory write and simplify flag decode while preserving blocking order and partial reset retention. | success | 否 | 否 | success | 225.036 | 0.228 | +0.0297 | accepted | 综合收益提升至 +0.0297（面积 225.036，延时 0.228） |
+| 2 | 7da9c6b92fb44d919fb15c585cc681f0 | Remove unobservable clear-on-pop memory writes and simplify SP decode with MSB check while preserving blocking order and partial reset of FULL. | success | 否 | 否 | success | 225.036 | 0.2281 | +0.0296 | rejected_metric | 综合收益 +0.0296 未优于当前最优 +0.0297 |
+| 3 | 6ec2f02f136341049cd55ac5c54b8e5b | Factor enable into a single gated clock-enable predicate and simplify SP decode, removing redundant FULL/EMPTY recomputation while preserving blocking order and partial reset. | success | 否 | 否 | success | 223.174 | 0.2173 | +0.0466 | accepted | 综合收益提升至 +0.0466（面积 223.174，延时 0.2173） |
+| 4 | ebf167ef747e42a78475c93bf88abf9a | Eliminate redundant FULL/EMPTY recomputation and the SP==0 comparator by deriving FULL/EMPTY directly from SP bits, and drop the unobservable clear-on-pop memory write while keeping the single-block blocking flow and partial-reset semantics. | success | 否 | 否 | success | 223.44 | 0.2289 | +0.0322 | rejected_metric | 综合收益 +0.0322 未优于当前最优 +0.0466 |
+| 5 | b05cb5f9b0c44b15b6cd93cfb4377e67 | Remove redundant FULL recomputation after push (SP-1==0 iff SP==1) and simplify EMPTY/zero checks to reduce combinational depth on SP fanout. | success | 否 | 否 | success | 222.642 | 0.2176 | +0.0475 | accepted | 综合收益提升至 +0.0475（面积 222.642，延时 0.2176） |

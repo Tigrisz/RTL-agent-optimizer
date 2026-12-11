@@ -1,0 +1,209 @@
+{
+  "case": "case1",
+  "top": "barrel_shifter",
+  "design_id": "barrel_shifter",
+  "backend": "custom",
+  "constraints": {
+    "delay_limit": 0.2287,
+    "delay_unit": "ns"
+  },
+  "usage_total": {
+    "prompt_tokens": 2733,
+    "completion_tokens": 737,
+    "total_tokens": 3470
+  },
+  "model_calls": 3,
+  "stop_reason": "tiny_converged",
+  "has_mock": false,
+  "baseline": {
+    "rtl": "benchmarks/public/opti_cases/case1/rtl.v",
+    "evaluate": {
+      "status": "success",
+      "area": 39.368,
+      "area_unit": "um^2",
+      "delay": 0.1694,
+      "delay_unit": "ns",
+      "abc_delay_ps": 169.35,
+      "delay_ltp": 3,
+      "critical_path": {
+        "start": "in [7]",
+        "end": "ins_00.out",
+        "length": 3
+      },
+      "timing_met": true,
+      "cell_count": 28,
+      "cell_area": {
+        "MUX2_X1": 27.93,
+        "NOR2_X1": 2.394,
+        "NOR3_X1": 2.128,
+        "NAND2_X1": 1.596,
+        "AND2_X1": 1.064,
+        "AOI21_X1": 1.064,
+        "INV_X1": 1.064,
+        "NAND3_X1": 1.064,
+        "OAI21_X1": 1.064
+      },
+      "seq_area": 0.0,
+      "seq_area_ratio": 0.0,
+      "report_path": "runs/full_v13a_2026-12-11/case1/eval_reports/rtl_1796975286101.log",
+      "error_type": null,
+      "error_log": null,
+      "runtime": 0.25
+    }
+  },
+  "best": {
+    "rtl": "runs/full_v13a_2026-12-11/case1/best.v",
+    "source": "f6e0c92c52094942885c0423587864f9",
+    "evaluate": {
+      "status": "success",
+      "area": 38.836,
+      "area_unit": "um^2",
+      "delay": 0.1685,
+      "delay_unit": "ns",
+      "abc_delay_ps": 168.52,
+      "delay_ltp": 3,
+      "critical_path": {
+        "start": "in [7]",
+        "end": "out [6]",
+        "length": 3
+      },
+      "timing_met": true,
+      "cell_count": 30,
+      "cell_area": {
+        "MUX2_X1": 22.344,
+        "AND2_X1": 3.192,
+        "NAND2_X1": 3.192,
+        "AOI21_X1": 2.128,
+        "NAND3_X1": 2.128,
+        "INV_X1": 1.596,
+        "NOR2_X1": 1.596,
+        "AOI211_X1": 1.33,
+        "AOI22_X1": 1.33
+      },
+      "seq_area": 0.0,
+      "seq_area_ratio": 0.0,
+      "report_path": "runs/full_v13a_2026-12-11/case1/eval_reports/candidate_1796975288991.log",
+      "error_type": null,
+      "error_log": null,
+      "runtime": 0.14
+    },
+    "iteration": 2,
+    "hw_score": 0.008351
+  },
+  "records": [
+    {
+      "iteration": 1,
+      "run_id": "72fd52f6433c429ca43be87621c60c0d",
+      "candidate_path": "runs/full_v13a_2026-12-11/case1/72fd52f6433c429ca43be87621c60c0d/candidate.v",
+      "strategy": "Collapse three mux stages into a single 8-bit variable right-shift assign, eliminating intermediate x/y nets and redundant muxes.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 1284,
+        "completion_tokens": 130,
+        "total_tokens": 1414,
+        "prompt_tokens_details": {
+          "cached_tokens": 1150
+        },
+        "prompt_cache_hit_tokens": 1150,
+        "prompt_cache_miss_tokens": 134
+      },
+      "elapsed_s": 0.93,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 38.836,
+      "delay": 0.1688,
+      "delay_unit": "ns",
+      "delay_ltp": 3,
+      "timing_met": true,
+      "hw_score": 0.007819,
+      "used_reasoner": false,
+      "decision": "accepted",
+      "reason": "综合收益提升至 +0.0078（面积 38.836，延时 0.1688）"
+    },
+    {
+      "iteration": 2,
+      "run_id": "f6e0c92c52094942885c0423587864f9",
+      "candidate_path": "runs/full_v13a_2026-12-11/case1/f6e0c92c52094942885c0423587864f9/candidate.v",
+      "strategy": "Implement right shift as explicit stage-by-stage mux tree (shift by 1,2,4) to reduce mux fan-in and area vs single variable shifter.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 639,
+        "completion_tokens": 235,
+        "total_tokens": 874,
+        "prompt_tokens_details": {
+          "cached_tokens": 384
+        },
+        "prompt_cache_hit_tokens": 384,
+        "prompt_cache_miss_tokens": 255
+      },
+      "elapsed_s": 1.29,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 38.836,
+      "delay": 0.1685,
+      "delay_unit": "ns",
+      "delay_ltp": 3,
+      "timing_met": true,
+      "hw_score": 0.008351,
+      "used_reasoner": false,
+      "decision": "accepted",
+      "reason": "综合收益提升至 +0.0084（面积 38.836，延时 0.1685）"
+    },
+    {
+      "iteration": 3,
+      "run_id": "be446231d3ce42068a06f4f3d58ca914",
+      "candidate_path": "runs/full_v13a_2026-12-11/case1/be446231d3ce42068a06f4f3d58ca914/candidate.v",
+      "strategy": "Flatten the three cascaded shift muxes into a single parallel mux tree selecting from precomputed shifted variants, reducing mux depth and area.",
+      "status": "success",
+      "is_mock": false,
+      "is_duplicate": false,
+      "duplicate_of": null,
+      "usage": {
+        "prompt_tokens": 810,
+        "completion_tokens": 372,
+        "total_tokens": 1182,
+        "prompt_tokens_details": {
+          "cached_tokens": 640
+        },
+        "prompt_cache_hit_tokens": 640,
+        "prompt_cache_miss_tokens": 170
+      },
+      "elapsed_s": 2.1,
+      "verify_status": "success",
+      "equivalent": true,
+      "verify_method": "yosys-formal",
+      "proof_level": "formal",
+      "verify_error_type": null,
+      "verify_error_log": null,
+      "eval_status": "success",
+      "eval_error_log": null,
+      "area": 38.836,
+      "delay": 0.1685,
+      "delay_unit": "ns",
+      "delay_ltp": 3,
+      "timing_met": true,
+      "hw_score": 0.008351,
+      "used_reasoner": false,
+      "decision": "rejected_metric",
+      "reason": "综合收益 +0.0084 未优于当前最优 +0.0084"
+    }
+  ]
+}

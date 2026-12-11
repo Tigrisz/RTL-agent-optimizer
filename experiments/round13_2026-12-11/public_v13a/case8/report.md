@@ -1,0 +1,17 @@
+# RTL 优化运行报告
+
+- 用例：`case8`  顶层：`verified_radix2_div`  设计标识：`verified_radix2_div`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 0.7337 ns
+- 模型用量：调用 4 次，输入 10073 / 输出 4876 / 合计 14949 token
+
+- 基线：{'rtl': 'benchmarks/public/opti_cases/case8/rtl.v', 'evaluate': {'status': 'success', 'area': 407.512, 'area_unit': 'um^2', 'delay': 0.5435, 'delay_unit': 'ns', 'abc_delay_ps': 543.49, 'delay_ltp': 19, 'critical_path': {'start': 'NEG_DIVISOR [1]', 'end': '$abc$1858$auto$wreduce.cc:514:run$920[0]', 'length': 19}, 'timing_met': True, 'cell_count': 258, 'cell_area': {'DFF_X1': 149.226, 'XNOR2_X1': 38.304, 'AOI21_X1': 25.536, 'MUX2_X1': 22.344, 'XOR2_X1': 22.344, 'NOR2_X1': 21.546, 'NAND2_X1': 16.758, 'AOI22_X1': 14.63, 'OAI21_X1': 12.768, 'INV_X1': 11.704, 'NOR3_X1': 10.64, 'OAI22_X1': 10.64, 'OR2_X1': 9.576, 'AOI211_X1': 7.98, 'OAI211_X1': 6.65, 'AOI222_X1': 6.384, 'NAND3_X1': 5.32, 'AND2_X1': 4.256, 'AND3_X1': 3.99, 'OR3_X1': 3.99, 'AOI221_X1': 1.596, 'NAND4_X1': 1.33}, 'seq_area': 149.226, 'seq_area_ratio': 0.3662, 'report_path': 'runs/full_v13a_2026-12-11/case8/eval_reports/rtl_1796975392974.log', 'error_type': None, 'error_log': None, 'runtime': 0.2}}
+- 最优：{'rtl': 'runs/full_v13a_2026-12-11/case8/best.v', 'source': 'beae110f6677499cb54c97c690177c90', 'evaluate': {'status': 'success', 'area': 414.428, 'area_unit': 'um^2', 'delay': 0.4624, 'delay_unit': 'ns', 'abc_delay_ps': 462.43, 'delay_ltp': 16, 'critical_path': {'start': 'SR [13]', 'end': '$abc$1941$auto$wreduce.cc:514:run$925[0]', 'length': 16}, 'timing_met': True, 'cell_count': 265, 'cell_area': {'DFF_X1': 149.226, 'XNOR2_X1': 39.9, 'AOI21_X1': 27.664, 'NOR2_X1': 25.536, 'MUX2_X1': 20.482, 'XOR2_X1': 17.556, 'AOI222_X1': 17.024, 'NAND2_X1': 15.162, 'OAI21_X1': 14.896, 'INV_X1': 13.832, 'AND2_X1': 10.64, 'OAI22_X1': 10.64, 'NOR3_X1': 7.448, 'AOI22_X1': 6.65, 'OR2_X1': 6.384, 'NAND3_X1': 5.32, 'AOI221_X1': 4.788, 'AND3_X1': 3.99, 'AOI211_X1': 3.99, 'NAND4_X1': 3.99, 'NOR4_X1': 3.99, 'OAI211_X1': 3.99, 'OR3_X1': 1.33}, 'seq_area': 149.226, 'seq_area_ratio': 0.3601, 'report_path': 'runs/full_v13a_2026-12-11/case8/eval_reports/candidate_1796975402644.log', 'error_type': None, 'error_log': None, 'runtime': 0.21}, 'iteration': 2, 'hw_score': 0.03628}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 985e4792bce84045ab07d0b0a5d81cac | Compress wide saved dividend/divisor to sign bits, use XOR+carry conditional negation, keep NEG_DIVISOR partial-reset and counter timing intact. | success | 否 | 否 | success | 406.714 | 0.532 | +0.0073 | accepted | 综合收益提升至 +0.0073（面积 406.714，延时 0.532） |
+| 2 | beae110f6677499cb54c97c690177c90 | Convert the 9-bit NEG_DIVISOR adder on the critical path into a 2-segment carry-select (L=4,H=5) while keeping all registers/FSM intact. | success | 否 | 否 | success | 414.428 | 0.4624 | +0.0363 | accepted | 综合收益提升至 +0.0363（面积 414.428，延时 0.4624） |
+| 3 | a815b62ff30e48bb822b504ae8878098 | Replace 9-bit CSA subtract with shared 8-bit subtract plus sign-based mux, and merge NEG_DIVISOR into a compact 9-bit register with reduced combinational depth. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found (st |
+| 4 | a09b32448afa4802a2181201725431bf | Compress NEG_DIVISOR to 8 bits and derive bit8 via carry from 8-bit subtract, using XOR+carry conditional negation for result. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found (st |

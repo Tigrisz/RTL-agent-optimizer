@@ -1,0 +1,18 @@
+# RTL 优化运行报告
+
+- 用例：`hidden_fir_mac`  顶层：`hidden_fir_mac`  设计标识：`hidden_fir_mac`
+- 候选生成后端：`custom`
+- 停止原因：`high_gain_converged`
+- 延时约束：≤ 1.2671 ns
+- 模型用量：调用 5 次，输入 7888 / 输出 3476 / 合计 11364 token
+
+- 基线：{'rtl': 'experiments/round13_2026-12-11/hidden_benchmarks/hidden_fir_mac.v', 'evaluate': {'status': 'success', 'area': 647.178, 'area_unit': 'um^2', 'delay': 0.9386, 'delay_unit': 'ns', 'abc_delay_ps': 938.56, 'delay_ltp': 28, 'critical_path': {'start': 'd0 [1]', 'end': '$auto$maccmap.cc:240:synth$900.Y [11]', 'length': 28}, 'timing_met': True, 'cell_count': 436, 'cell_area': {'DFF_X1': 203.49, 'XNOR2_X1': 102.144, 'XOR2_X1': 82.992, 'AOI21_X1': 70.224, 'OAI21_X1': 50.008, 'NOR2_X1': 41.496, 'NAND2_X1': 19.95, 'AND2_X1': 18.088, 'INV_X1': 18.088, 'AOI211_X1': 14.63, 'NAND3_X1': 10.64, 'OR2_X1': 5.32, 'OR3_X1': 5.32, 'NOR3_X1': 3.192, 'AOI221_X1': 1.596}, 'seq_area': 203.49, 'seq_area_ratio': 0.3144, 'report_path': 'runs/hidden_v13b_2026-12-11/hidden_fir_mac/eval_reports/hidden_fir_mac_1796975966800.log', 'error_type': None, 'error_log': None, 'runtime': 0.18}}
+- 最优：{'rtl': 'runs/hidden_v13b_2026-12-11/hidden_fir_mac/best.v', 'source': 'eaf026c1cda74d3391d352042380af5b', 'evaluate': {'status': 'success', 'area': 618.716, 'area_unit': 'um^2', 'delay': 0.7901, 'delay_unit': 'ns', 'abc_delay_ps': 790.1, 'delay_ltp': 27, 'critical_path': {'start': 'd0 [0]', 'end': '$auto$maccmap.cc:240:synth$866.Y [11]', 'length': 27}, 'timing_met': True, 'cell_count': 416, 'cell_area': {'DFF_X1': 203.49, 'XNOR2_X1': 110.124, 'AOI21_X1': 67.032, 'OAI21_X1': 59.584, 'XOR2_X1': 49.476, 'NOR2_X1': 25.536, 'INV_X1': 23.94, 'AND2_X1': 22.344, 'NAND2_X1': 16.758, 'AOI211_X1': 14.63, 'OR2_X1': 11.704, 'AND3_X1': 5.32, 'NOR3_X1': 3.192, 'OAI33_X1': 1.862, 'NOR4_X1': 1.33, 'OR3_X1': 1.33, 'NAND3_X1': 1.064}, 'seq_area': 203.49, 'seq_area_ratio': 0.3289, 'report_path': 'runs/hidden_v13b_2026-12-11/hidden_fir_mac/eval_reports/candidate_1796976152275.log', 'error_type': None, 'error_log': None, 'runtime': 0.18}, 'iteration': 3, 'hw_score': 0.069454}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 9739bdd3c02d4151bb9e8fcbb8109c84 | Replace constant multiplies with shift-add CSD forms and balance the 4-term adder tree, preserving all registers and cycle behavior. | success | 否 | 否 | error | None | None | - | verify_error | 验证工具error，不算不等价 |
+| 2 | edad8478534c4c4aaee6352e1ea88c76 | Replace constant multiplies with shift-add forms and share the common d1/d2 coefficient path via a symmetric sum before accumulation. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found (st |
+| 3 | eaf026c1cda74d3391d352042380af5b | Replace constant multiplies with shift-add forms and balance the 4-term accumulation tree; keep reset/enable semantics identical. | success | 否 | 否 | success | 618.716 | 0.7901 | +0.0695 | accepted | 综合收益提升至 +0.0695（面积 618.716，延时 0.7901） |
+| 4 | f836472295814401912eb8d22fbab830 | Share the x3 multiplier via a single constant-multiply datapath and balance the four-tap sum into a two-level tree, keeping the same registered I/O behavior. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found (st |
+| 5 | 159b4d6b0e1444eeb7b404c1a9e22515 | Use carry-save compressor tree (3:2 and 4:2) for the 4-tap FIR sum, then a single final carry-propagate add, with full-width partial products to avoid truncation. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found (st |

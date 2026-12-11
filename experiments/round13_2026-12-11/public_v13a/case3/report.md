@@ -1,0 +1,18 @@
+# RTL 优化运行报告
+
+- 用例：`case3`  顶层：`fixed_point_subtractor`  设计标识：`fixed_point_subtractor`
+- 候选生成后端：`custom`
+- 停止原因：`max_iters`
+- 延时约束：≤ 1.6743 ns
+- 模型用量：调用 5 次，输入 9709 / 输出 2819 / 合计 12528 token
+
+- 基线：{'rtl': 'benchmarks/public/opti_cases/case3/rtl.v', 'evaluate': {'status': 'success', 'area': 434.644, 'area_unit': 'um^2', 'delay': 1.2402, 'delay_unit': 'ns', 'abc_delay_ps': 1240.17, 'delay_ltp': 62, 'critical_path': {'start': 'a [1]', 'end': 'c [31]', 'length': 62}, 'timing_met': True, 'cell_count': 378, 'cell_area': {'XNOR2_X1': 105.336, 'MUX2_X1': 48.412, 'XOR2_X1': 35.112, 'AOI21_X1': 34.048, 'NAND2_X1': 33.516, 'NOR2_X1': 33.516, 'OAI21_X1': 29.792, 'INV_X1': 22.876, 'AND2_X1': 19.152, 'OR2_X1': 14.896, 'OAI211_X1': 9.31, 'AND3_X1': 7.98, 'NAND4_X1': 6.65, 'NOR4_X1': 6.65, 'NAND3_X1': 6.384, 'NOR3_X1': 5.32, 'OR3_X1': 3.99, 'AOI221_X1': 3.192, 'AOI22_X1': 2.66, 'OAI221_X1': 1.596, 'OR4_X1': 1.596, 'AOI211_X1': 1.33, 'OAI22_X1': 1.33}, 'seq_area': 0.0, 'seq_area_ratio': 0.0, 'report_path': 'runs/full_v13a_2026-12-11/case3/eval_reports/rtl_1796975302759.log', 'error_type': None, 'error_log': None, 'runtime': 0.21}}
+- 最优：{'rtl': 'runs/full_v13a_2026-12-11/case3/best.v', 'source': 'd8b03c8b6b9b494db88ff5aebb8c1955', 'evaluate': {'status': 'success', 'area': 438.634, 'area_unit': 'um^2', 'delay': 1.1209, 'delay_unit': 'ns', 'abc_delay_ps': 1120.86, 'delay_ltp': 47, 'critical_path': {'start': 'a [1]', 'end': 'c [30]', 'length': 47}, 'timing_met': True, 'cell_count': 397, 'cell_area': {'XNOR2_X1': 95.76, 'NOR2_X1': 48.678, 'XOR2_X1': 41.496, 'AOI21_X1': 39.368, 'OAI21_X1': 34.048, 'NAND2_X1': 27.93, 'INV_X1': 26.6, 'AOI22_X1': 18.62, 'AND2_X1': 15.96, 'OAI211_X1': 10.64, 'NOR3_X1': 9.576, 'MUX2_X1': 9.31, 'NAND4_X1': 9.31, 'AOI211_X1': 7.98, 'OR2_X1': 6.384, 'NOR4_X1': 5.32, 'OR3_X1': 5.32, 'AOI221_X1': 4.788, 'OAI221_X1': 4.788, 'AOI222_X1': 4.256, 'NAND3_X1': 4.256, 'OAI22_X1': 3.99, 'AND3_X1': 2.66, 'OR4_X1': 1.596}, 'seq_area': 0.0, 'seq_area_ratio': 0.0, 'report_path': 'runs/full_v13a_2026-12-11/case3/eval_reports/candidate_1796975312019.log', 'error_type': None, 'error_log': None, 'runtime': 0.24}, 'iteration': 4, 'hw_score': 0.024268}
+
+| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 综合收益 | 决策 | 说明 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 59a883ad587040648a034e00dd4b52a2 | Share the single magnitude adder across both mixed-sign branches and compute the sign/zero logic combinationally without extra adders. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found: ga |
+| 2 | cae97038700e46e48cf1dd923de68aef | Share one magnitude adder across mixed-sign branches and compute sign from a_gt_b/sum_zero with ZSA zero detection, keeping same-sign subtract separate. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found: ga |
+| 3 | e5d67e5aee384ecf8cbf52e3f9d67fb7 | Reuse one magnitude adder for both cross-sign branches and derive sign from comparison, eliminating branch duplication while preserving exact semantics. | success | 否 | 否 | failed | None | None | - | rejected_verify | not_equivalent: counterexample found: ga |
+| 4 | d8b03c8b6b9b494db88ff5aebb8c1955 | Factor sign-magnitude logic: single magnitude add/sub with shared zero-detect and unified sign mux to remove duplicated branch adders. | success | 否 | 否 | success | 438.634 | 1.1209 | +0.0243 | accepted | 综合收益提升至 +0.0243（面积 438.634，延时 1.1209） |
+| 5 | 307143456c4841b394366c6ef8293f3b | Replace the XOR/reduce_or zero-detect with direct equality compare and restructure sign logic into a compact magnitude-compare based mux tree. | success | 否 | 否 | success | 426.398 | 1.2313 | +0.0116 | rejected_metric | 综合收益 +0.0116 未优于当前最优 +0.0243 |

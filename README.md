@@ -1,30 +1,38 @@
 # RTL 自动优化 Agent 大作业
 
-四人分工与一个月实施计划。团队规模：4 人；实施周期：约 4 周。
+面向 Verilog/SystemVerilog RTL 的全自动优化闭环系统（A 主控 + B 形式/仿真等价验证 + C Yosys/ABC 面积与物理延时评估 + D LLM 结构分析与反馈重写）。
 
-## 仓库结构与开发起步
+## 当前完成状态与核心指标（Round 13 定稿）
 
-当前仓库提供基础目录、配置模板和接口草案。D 已实现可独立调用的候选生成、反馈策略、重复检测和运行记录，见 [运行说明](docs/optimization.md)；已在 Demo 上完成真实模型生成，验证、评估及完整 Agent 入口尚未实现。
+- **全链路闭环已完整集成**：`src/controller`（A）+ `src/verification`（B）+ `src/evaluation`（C）+ `src/optimization`（D），支持自动检测顶层、时钟/复位极性、零手工参数一键优化。
+- **单元测试**：`bash run_tests.sh` **67/67 全部通过**（`tests/` 33/33 + `tests/verification/` 34/34）。
+- **公开 8 用例实测（Round 13A / 13B 零改动连续两轮）**：
+  - 连续 **16/16（100%）** 形式等价验证通过且全部正收益；
+  - 单轮累计硬件效用 $U_{\text{hw}} = \mathbf{+0.4217}$ / $\mathbf{+0.4539}$（两轮均值 **`+0.4378`**，总面积 `-10.21%` / `-10.65%`，平均 `97.4k` Token / `95.7 s`）；
+  - 单轮峰值（Round 12B）达 **`+0.4887`**；跨轮最优归档（[experiments/best_rtl_2026-12-11/](experiments/best_rtl_2026-12-11/manifest.json)）累计 $U_{\text{hw}} = \mathbf{+0.6139}$（总面积 `-10.10%`）。
+- **4 类未见合成隐藏压测（[experiments/round13_2026-12-11/](experiments/round13_2026-12-11/README.md)）**：`hidden_v13b` 达成 **4/4（100%）全正收益**，累计 $U_{\text{hw}} = \mathbf{+0.2128}$（`45.3k` Token）。
+- 完整实验汇总见 [experiments/results_2026-12-11.md](experiments/results_2026-12-11.md)。
+
+## 仓库结构与快速运行
 
 ```text
 RTL-agent-optimizer/
 ├── README.md
-├── requirements.txt       # 框架确定后补充实际 Python 依赖
+├── requirements.txt       # Python 依赖说明（核心仅依赖标准库）
+├── run_tests.sh           # 一键运行全部 67 项单元测试（A/B/C/D + 真实工具）
 ├── .gitignore
-├── .env.example           # 模型配置模板
-├── tools.env.example      # WSL 工具与库路径模板
+├── .env.example           # 模型 API 配置模板（勿提交真实 .env）
+├── tools.env.example      # WSL Yosys/ABC 与工艺库路径模板（勿提交真实 tools.env）
 ├── src/
-│   ├── controller/        # A：主控与集成
-│   ├── verification/      # B：等价验证
-│   ├── evaluation/        # C：综合与性能评估
-│   └── optimization/      # D：候选生成与反馈策略
-├── tests/                 # 模块测试与联调
-├── benchmarks/public/     # 待导入课程公开原始 RTL
-├── configs/               # 待确认的统一配置与约束
-├── experiments/           # 精选候选、摘要与复现说明
-└── docs/
-    ├── interfaces.md      # 第一周接口草案
-    └── weekly/            # 周计划与会议纪要模板
+│   ├── controller/        # A：主控调度、双路并发择优、延时打磨与早停状态机
+│   ├── verification/      # B：三阶段形式等价验证（equiv_induct / PDR / tempinduct）与仿真回归
+│   ├── evaluation/        # C：Yosys + ABC stime 工艺映射面积与物理延时评估
+│   └── optimization/      # D：RTL 静态结构分析、语义契约、前缀缓存 Prompt 与反馈重写
+├── tests/                 # 67 项单元与真实工具集成测试
+├── benchmarks/public/     # 课程公开 8 用例原始 RTL（case1–case8）
+├── configs/               # 统一配置清单与参数说明
+├── experiments/           # 跨轮最优 RTL、实验汇总报告与 Round 13 完整复现数据
+└── docs/                  # 模块设计、接口约定与周报文档
 ```
 
 基础工具安装完成后，在 WSL / Ubuntu 中执行：
@@ -32,19 +40,20 @@ RTL-agent-optimizer/
 ```bash
 git clone https://github.com/Tigrisz/RTL-agent-optimizer.git
 cd RTL-agent-optimizer
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
-cp tools.env.example tools.env
+cp .env.example .env           # 填写 DEEPSEEK_API_KEY
+cp tools.env.example tools.env # 填写 YOSYS_BIN 与 LIB_FILE 路径
+
+# 加载工具路径并运行全量单测（67/67）
+set -a && source tools.env && set +a
+bash run_tests.sh
+
+# 一键优化单个公开或未知 RTL（自动识别顶层、时钟、复位与延时护栏）
+python3 -m src.controller.main \
+  --rtl benchmarks/public/opti_cases/case7/rtl.v \
+  --case case7 --backend custom --workdir runs/repro_case7 --max-iters 5 --patience 4
 ```
 
-填写本地配置；D optimize 会读取 `.env`，其他骨架尚不会自动加载这些文件。D 原型仅使用 Python 标准库。requirements.txt 当前只有说明，确定框架后由负责人添加经过验证的依赖版本。
-真实 API Key、机器路径及临时运行输出不提交；精选实验按 [实验记录说明](experiments/README.md) 整理。
-
-开始开发前，全组确认 [接口约定](docs/interfaces.md) 和 [统一配置清单](configs/README.md)。
-每项任务从最新 main 创建独立分支，通过 PR 说明修改与实际验证后合并；公共接口变化提前通知相关成员。
-周计划与周会记录使用 [模板](docs/weekly/template.md)。
+真实 API Key、机器路径及临时运行输出（`runs/`）均已加入 `.gitignore` 严禁提交；精选实验与复现数据见 [实验记录说明](experiments/README.md)。
 
 | 项目目标<br>搭建自动化 RTL 优化 Agent：输入原始 RTL，生成候选实现，完成等价性验证及综合评估，在满足延时要求的前提下尽量缩小面积；通过多轮反馈迭代，输出最优有效 RTL 与评估报告。具体大模型暂不预设。 |
 
