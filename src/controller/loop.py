@@ -137,7 +137,7 @@ class Controller:
                      f"延时={baseline_eval.get('delay')} "
                      f"timing_met={baseline_eval.get('timing_met')}")
 
-        feedback: Optional[Dict] = None
+        feedback: Optional[Dict] = {"baseline": state.baseline}
         tried = []
         no_improve = 0
         stop_reason = "max_iters"
@@ -259,6 +259,8 @@ class Controller:
                 rec["delay"] = ev.get("delay")
                 rec["timing_met"] = ev.get("timing_met")
                 rec["eval_error_log"] = (ev.get("error_log") or "")[:400] or None
+                self.log(f"    评估：面积={rec['area']} 延时={rec['delay']} 级 "
+                         f"timing_met={rec['timing_met']}")
 
             # ---- 决策 ----
             decision, reason = self._decide(ver, ev, best_area, verified_ok,
@@ -351,8 +353,9 @@ class Controller:
         if area is None:
             return "eval_error", "C 返回成功但没有面积数据"
         if best_area is not None and area >= best_area:
-            return "rejected_metric", f"面积 {area} 未优于当前最优 {best_area}"
-        return "accepted", f"面积 {area} 下降且延时达标"
+            return "rejected_metric", (f"面积 {area} 未优于当前最优 {best_area}"
+                                       f"（延时 {ev.get('delay')} 级）")
+        return "accepted", (f"面积 {area} 下降、延时 {ev.get('delay')} 级达标")
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -366,6 +369,7 @@ class Controller:
             "is_mock": bool(res.get("is_mock")),
             "missing_stages": missing,
             "candidate_id": res.get("run_id"),
+            "duplicate_of": res.get("duplicate_of"),
             "verify": ver,
             "evaluate": ev,
             "baseline": state.baseline,
