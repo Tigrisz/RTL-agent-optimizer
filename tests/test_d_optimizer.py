@@ -360,4 +360,116 @@ class TestControllerAdapter(unittest.TestCase):
             self.assertTrue(any('Mode: repair' in pr for pr in prompts))
             self.assertTrue(any('Mode: explore' in pr for pr in prompts))
 
+    def test_cex_xor_bit_diff_prefix_cache_and_hidden_hints(self):
+        from src.optimization.optimizer import _summarize_counterexample, build_prompt, RULES
+        from src.optimization.analyzer import analyze
+
+        # 1) Single-bit sign flip XOR diagnosis
+        diag = _summarize_counterexample({
+            'equivalent': False,
+            'error_log': 'counterexample found: gate_c=-134217728(0xf8000000), gold_c=2013265920(0x78000000), in_a=1(0x1)',
+        })
+        self.assertIn('xor=0x80000000', diag)
+        self.assertIn('ONLY bit [31] differs', diag)
+
+        # 2) Static prefix invariant for KV cache hits across iterations
+        prof = {'top': 'unit', 'tags': ['logic'], 'ff_count': 0, 'ff_bits': 0, 'structural_hints': [], 'semantic_contracts': []}
+        p1 = build_prompt(RTL, prof, RULES[0], {'history': []}, 'explore')
+        p2 = build_prompt(RTL, prof, RULES[1], {'history': [{'strategy_id': 'R01', 'status': 'ok'}]}, 'refine')
+        marker = f'RTL:\n{RTL}\n\n'
+        self.assertIn(marker, p1)
+        self.assertEqual(p1.split(marker)[0], p2.split(marker)[0])
+
+        # 3) New hidden-case structural hints (mul, fsm, wide_mux)
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            mul_v = root / 'mul.v'
+            mul_v.write_text('module m(input [7:0] a, output [15:0] y); assign y = a * 8\'d13; endmodule\n', encoding='utf-8')
+            fsm_v = root / 'fsm.v'
+            fsm_v.write_text(
+                'module f(input clk, input rst, input go, output reg [1:0] st);\n'
+                'always @(posedge clk) begin if (rst) st <= 2\'d0; else case (st) 2\'d0: st <= go ? 2\'d1 : 2\'d0; default: st <= 2\'d0; endcase end\n'
+                'endmodule\n',
+                encoding='utf-8',
+            )
+            mux_v = root / 'mux.v'
+            mux_v.write_text(
+                'module x(input [5:0] r, output reg [2:0] g);\n'
+                'always @(*) begin if (r[0]) g=0; else if (r[1]) g=1; else if (r[2]) g=2; else if (r[3]) g=3; else if (r[4]) g=4; else if (r[5]) g=5; else g=7; end\n'
+                'endmodule\n',
+                encoding='utf-8',
+            )
+            self.assertTrue(any(h.startswith('multiplier_or_mac:') for h in analyze(mul_v, yosys='__missing__')['structural_hints']))
+            self.assertTrue(any(h.startswith('fsm_state_decode:') for h in analyze(fsm_v, yosys='__missing__')['structural_hints']))
+            self.assertTrue(any(h.startswith('wide_mux_or_priority:') for h in analyze(mux_v, yosys='__missing__')['structural_hints']))
+
+    def test_round12_csa_guard_baseline_hint_merge_and_refine_pointer_hint(self):
+        from src.optimization.optimizer import build_prompt, RULES
+
+        # 1) delay_polish includes exact-width CSA & off-critical-path area guardrail
+        prof_dp = {'top': 'u', 'tags': ['add', 'register'], 'ff_count': 10, 'ff_bits': 10, 'structural_hints': [], 'semantic_contracts': []}
+        p_dp = build_prompt(RTL, prof_dp, RULES[0], {'delay_polish': True}, 'delay_polish')
+        self.assertIn('assign {lo_co, lo_sum}', p_dp)
+        self.assertIn('NEVER use `(a+b) >> L`', p_dp)
+        self.assertIn('off-critical-path', p_dp)
+
+        # 2) unproven / timeout feedback injects FORMAL PROVABILITY FEEDBACK (and no negative-ROI one-hot pointer hint)
+        prof_mem = {
+            'top': 'lifo', 'tags': ['register', 'memory'], 'ff_count': 4, 'ff_bits': 16,
+            'structural_hints': ['small_memory_or_x_output: Keep original flow.'],
+            'semantic_contracts': [],
+        }
+        p_refine_lo = build_prompt(RTL, prof_mem, RULES[0], {'best_hw_score': 0.015}, 'refine')
+        self.assertNotIn('OPTIONAL ADVANCED POINTER RECODING', p_refine_lo)
+        self.assertNotIn('FORMAL PROVABILITY FEEDBACK', p_refine_lo)
+        p_unproven = build_prompt(
+            RTL, prof_dp, RULES[0],
+            {'verify': {'status': 'error', 'equivalent': None, 'error_type': 'unproven'}},
+            'refine',
+        )
+        self.assertIn('FORMAL PROVABILITY FEEDBACK', p_unproven)
+
+        # 3) Baseline structural_hints preserved at low gain (<0.02) without mutating analysis_cache
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            gold_v = root / 'gold.v'
+            cand_v = root / 'cand.v'
+            gold_v.write_text(
+                'module acc(input clk, input rst, input en, input [7:0] d, output reg [7:0] q);\n'
+                'reg [1:0] cnt;\n'
+                'always @(posedge clk) begin\n'
+                '  if (rst) begin cnt <= 0; q <= 0; end\n'
+                '  else if (en && cnt == 2\'d0) begin cnt <= cnt + 1\'b1; q <= d; end\n'
+                '  else if (en) begin cnt <= cnt + 1\'b1; q <= q + d; end\n'
+                'end\nendmodule\n',
+                encoding='utf-8',
+            )
+            cand_v.write_text(
+                'module acc(input clk, input rst, input en, input [7:0] d, output reg [7:0] q);\n'
+                'reg [1:0] cnt;\n'
+                'always @(posedge clk) begin\n'
+                '  if (rst) begin cnt <= 0; q <= 0; end\n'
+                '  else if (en) begin cnt <= cnt + 1\'b1; q <= (cnt == 0) ? d : q + d; end\n'
+                'end\nendmodule\n',
+                encoding='utf-8',
+            )
+            seen_prompts = []
+
+            def fake(prompt, **kw):
+                seen_prompts.append(prompt)
+                return {
+                    'rtl': 'module acc(input clk, input rst, input en, input [7:0] d, output reg [7:0] q); reg [1:0] cnt; always @(posedge clk) begin if (rst) begin cnt <= 0; q <= 0; end else if (en) begin cnt <= cnt + 1\'b1; q <= (&cnt) ? d : q + d; end end endmodule',
+                    'strategy': 'keep_hint',
+                }, {'total_tokens': 10}
+
+            o = Optimizer(root / 'out', yosys='__missing_yosys__', client=fake)
+            # First cache cand_v's own profile (no shared_enable_accumulator hint)
+            orig_cand_prof = o.profile(cand_v, 'acc')
+            self.assertFalse(any(h.startswith('shared_enable_accumulator:') for h in orig_cand_prof['structural_hints']))
+            o.optimize(cand_v, {'top': 'acc', 'run_id': 'bh', 'golden_rtl': str(gold_v), 'best_hw_score': 0.0035})
+            self.assertIn('shared_enable_accumulator:', seen_prompts[0])
+            self.assertIn('pure counter test', seen_prompts[0])
+            # analysis_cache entry for cand_v must NOT have been mutated!
+            self.assertFalse(any(h.startswith('shared_enable_accumulator:') for h in o.profile(cand_v, 'acc')['structural_hints']))
+
 if __name__=='__main__': unittest.main()

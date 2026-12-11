@@ -185,20 +185,23 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
     expr_s = re.sub(r"\[[^\]]*\]", "", s)
     real_add_cnt = len(re.findall(r"(?<!\+)\+(?!\+)", expr_s))
     real_sub_cnt = len(re.findall(r"(?<!-)-(?!-)", expr_s))
+    real_mul_cnt = len(re.findall(r"(?<!\()\*", expr_s))
     strict_cmp_cnt = len(re.findall(r"(?<![<>=!])<(?!<|=)|(?<![<>=!])>(?!>|=)", expr_s))
     is_cmp_sub_chain = ("register" not in tags and strict_cmp_cnt >= 4 and real_sub_cnt >= 4)
 
     if "pipeline" in tags and "add" in tags and (ff_bits >= 64 or len(re.findall(r"_ff\d*\b", s, re.I)) >= 4):
         hints.append(
-            "operand_delay_chain: Precompute widened (W+1) partial sums before operand delay chains to cut flip-flop area ~15-30% "
-            "(keep adders simple on pass 1; keep latency, enable, reset, and every output-slice delay-register stage count exact)."
+            "operand_delay_chain: Replace paired W-bit operand delay chains (a_k, b_k) with a single precomputed (W+1)-bit partial-sum delay chain (sum_k = a_k + b_k) "
+            "to cut flip-flop area ~15-30% — do NOT keep the redundant a_k/b_k delay FFs once replaced! "
+            "Keep adders simple on pass 1 and NEVER collapse multi-stage pipelined adders into a single-cycle wide combinational adder; "
+            "if original operand delay FFs were un-gated, keep the replacement partial-sum delay FFs un-gated too, and preserve exact stage_en gating and output-slice delay-register stage counts."
         )
     if "register" not in tags and not is_cmp_sub_chain and (real_add_cnt + real_sub_cnt) >= 3 and counts.get("mux", 0) >= 3:
         hints.append(
             "duplicated_branch_arith: Share identical branch sums (a+b / b+a) into one adder and keep a-b separate "
             "(avoid gating >=24-bit operands with a single high-fanout 1-bit control net). "
             "For zero-check on a W-bit unsigned magnitude sum (ma+mb == 0, excluding sign bit), use carry-free Zero-Sum Anticipation: "
-            "zsa = (ma ^ mb) ^ {(ma[W-2:0] | mb[W-2:0]), 1'b0}; sum_is_zero = ~(|zsa); (ensure W matches the magnitude slice width!)."
+            "zsa = (ma ^ mb) ^ {(ma[W-2:0] | mb[W-2:0]), 1'b0}; sum_is_zero = ~(|zsa); (ensure W matches the magnitude slice width and preserve exact sign/zero-suppression on every branch)."
         )
     if is_cmp_sub_chain:
         hints.append(
@@ -211,12 +214,14 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
         )
     if "register" in tags and ("memory" in tags or re.search(r"\d+'[bh]x\b", s, re.I)):
         hints.append(
-            "small_memory_or_x_output: Avoid shift-register recoding (3-way muxes hurt area/delay) and keep existing synchronous array reset loops. "
-            "Remove unobservable clear-on-pop writes (popped slot overwritten before next read) and simplify flag/pointer decode while preserving partial-reset retention."
+            "small_memory_or_x_output: Keep the existing synchronous array reset loop, original pointer register width, and single-block blocking assignment control flow "
+            "(do NOT recode as a shift register, do NOT split a 3-bit pointer into a 2-bit index + flag, and do NOT rewrite blocking sequential flag updates into a separate combinational next-state block, which breaks partial-reset/flag retention). "
+            "Remove unobservable clear-on-pop memory writes (popped slot overwritten before next read) and simplify flag/pointer decode cleanly (e.g. MSB check for a power-of-two bound and concise zero/non-zero check) while preserving exact reset and blocking order."
         )
     if "register" not in tags and "add" in tags and re.search(r"\bcase\s*\(", s):
         hints.append(
-            "late_conditional_increment: Precompute inc = wide_vec + 1'b1 in parallel with 1-bit flag decode, then select (flag ? inc : wide_vec) via a final MUX to cut delay ~20-30%."
+            "late_conditional_increment: Precompute inc = wide_vec + 1'b1 in parallel with 1-bit flag decode, then select (flag ? inc : wide_vec) via a final MUX to cut delay ~20-30%. "
+            "For W>=16-bit incrementers, split into 2-segment (W/2+W/2) parallel Carry-Select increment (lo_inc=lo+1, hi_inc=hi+1, inc={(&lo)?hi_inc:hi, lo_inc}) before the final MUX."
         )
     narrow_regs = _detect_partial_bit_read_regs(s)
     if "register" in tags and narrow_regs:
@@ -234,9 +239,29 @@ def _detect_structural_hints(s, tags, counts, ff_bits=0):
         hints.append(
             "shared_enable_accumulator: Repeated enable guards (else if (en && cond) ... else if (en) ...) detected in sequential adder/counter logic. "
             "Note: Yosys already eliminates unused duplicate registers automatically — do NOT stop at deleting dead registers! "
-            "Factor the shared enable `if (en)` outside the inner `if (cond)`, size all counter/reset/operand literals to exact register widths "
-            "(e.g. explicit zero-extension for narrower inputs, `&count` for max-count), and precompute `sum_next = acc + in` in parallel with `cond` "
+            "Factor the shared enable `if (en)` outside the inner `if (cond)`, keep the inner condition `cond` (e.g. first-cycle / max-count check) as a pure counter test "
+            "(do NOT redundantly fold the outer `en` guard into `cond`, which pushes `en` onto the data MUX critical path), size all counter/reset/operand literals to exact register widths "
+            "(e.g. explicit zero-extension for narrower inputs, `&count` for max-count), rely on natural wrap-around (`count <= count + 1`) for 2^k-modulus counters "
+            "to remove redundant reset-to-zero compare/MUXes, and precompute `sum_next = acc + in` in parallel with `cond` "
             "so the 2:1 select mux sits AFTER the adder (do NOT gate `acc` before the adder, which pushes `cond` onto the carry chain and hurts delay)."
+        )
+    if real_mul_cnt >= 1:
+        hints.append(
+            "multiplier_or_mac: Multiplication detected. Replace constant multiplies with minimal shift-add/CSD expressions, "
+            "share mutually-exclusive multipliers across branches via operand muxing, isolate unused multiplier operands, "
+            "and balance downstream adder/MAC accumulation trees while preserving exact bit-widths and signedness."
+        )
+    if "register" in tags and "memory" not in tags and re.search(r"\bcase[xz]?\s*\(", s):
+        hints.append(
+            "fsm_state_decode: Sequential case-based state/control decode detected. Factor shared enable/reset guards, "
+            "hoist common subexpressions across case arms, simplify redundant next-state and output decode logic, "
+            "and preserve exact reset state values and cycle-by-cycle latency."
+        )
+    if "register" not in tags and not is_cmp_sub_chain and (real_add_cnt + real_sub_cnt + real_mul_cnt) == 0 and counts.get("mux", 0) >= 6:
+        hints.append(
+            "wide_mux_or_priority: Deep combinational mux/priority tree detected without wide arithmetic. "
+            "Balance chained if/else-if priority selects into a shallow parallel/binary tree, factor common decode conditions, "
+            "and simplify mutually-exclusive or don't-care branches."
         )
     return hints
 
@@ -282,9 +307,10 @@ def analyze(path, top=None, yosys="yosys"):
     try:
         with tempfile.TemporaryDirectory() as td:
             dest = Path(td) / "n.json"
+            sync_check = "; async2sync; check -assert" if "register" in tags else ""
             script = (
                 f"read_verilog -sv {quoted(Path(path).resolve())}; "
-                f"hierarchy -check -top {top}; proc; flatten; opt; check -assert; write_json {quoted(dest)}"
+                f"hierarchy -check -top {top}; proc; flatten; opt; check -assert; write_json {quoted(dest)}{sync_check}"
             )
             p = subprocess.run([yosys, "-Q", "-T", "-p", script], capture_output=True, text=True, timeout=45)
             if p.returncode:

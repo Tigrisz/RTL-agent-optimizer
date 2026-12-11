@@ -41,6 +41,44 @@ def _merge_usage(u1, u2):
     return merged or dict(u2 or u1)
 
 
+def _parse_cex_uint(val_str):
+    """Parse an unsigned integer from verifier value tokens like '-134217728(0xf8000000)', \"65'h29fe\", \"8'b1010\", or '82'."""
+    s = (val_str or "").strip()
+    if not s:
+        return None
+    m_paren = re.search(r"\(0x([0-9a-fA-F]+)\)", s)
+    if m_paren:
+        return int(m_paren.group(1), 16)
+    m_vh = re.fullmatch(r"\d+'h([0-9a-fA-F_]+)", s, re.I)
+    if m_vh:
+        return int(m_vh.group(1).replace("_", ""), 16)
+    m_vb = re.fullmatch(r"\d+'b([01_]+)", s, re.I)
+    if m_vb:
+        return int(m_vb.group(1).replace("_", ""), 2)
+    m_hex = re.fullmatch(r"0x([0-9a-fA-F]+)", s, re.I)
+    if m_hex:
+        return int(m_hex.group(1), 16)
+    if re.fullmatch(r"\d+", s):
+        return int(s, 10)
+    return None
+
+
+def _format_xor_diff(gv, ov):
+    gi = _parse_cex_uint(gv)
+    oi = _parse_cex_uint(ov)
+    if gi is None or oi is None:
+        return ""
+    xor = gi ^ oi
+    if xor == 0 or max(gi, oi) <= 1:
+        return ""
+    bits = [b for b in range(xor.bit_length()) if (xor >> b) & 1]
+    if len(bits) == 1:
+        return f", xor=0x{xor:x}, ONLY bit [{bits[0]}] differs"
+    if len(bits) <= 4:
+        return f", xor=0x{xor:x}, diff_bits={bits}"
+    return f", xor=0x{xor:x}, {len(bits)} bits differ in [{bits[0]}..{bits[-1]}]"
+
+
 def _summarize_counterexample(ver):
     """Translate verifier counterexample log into a focused mismatch diagnosis for repair."""
     if not isinstance(ver, dict) or ver.get("equivalent") is not False:
@@ -60,7 +98,8 @@ def _summarize_counterexample(ver):
         ov = gold_vals.get(sig)
         if gv is not None and ov is not None:
             if gv != ov:
-                diffs.append(f"{sig} (candidate={gv} vs golden={ov})")
+                bit_note = _format_xor_diff(gv, ov)
+                diffs.append(f"{sig} (candidate={gv} vs golden={ov}{bit_note})")
             else:
                 matches.append(f"{sig}={ov}")
     if not diffs:
@@ -139,9 +178,19 @@ def build_prompt(source, profile, rule, feedback, mode):
         )
     elif mode == "delay_polish":
         timing_guidance = (
-            "\nCOMPOUND DELAY POLISH INSTRUCTION: Current RTL ALREADY cut area/FFs while delay barely improved. "
-            "KEEP all existing area/FF optimizations intact! On top of them, rewrite critical-path W>=12-bit adders/incrementers "
-            "as 2-segment (W/2 + W/2) Carry-Select (lo, hi0, hi1 in parallel, muxed on lo carry-out) to cut delay ~20% for <3% area."
+            "\nCOMPOUND DELAY POLISH INSTRUCTION: Current RTL ALREADY improved hardware score while critical-path delay has headroom. "
+            "KEEP all existing area/FF/semantic optimizations intact — do NOT alter FSM/counter/valid control logic, reset behavior, or register bit-widths, "
+            "and NEVER break strict '>' boundaries or merge separate add/sub into a single high-fanout control-gated adder! "
+            "ONLY rewrite the SINGLE reported critical-path W>=8-bit combinational adder/subtractor/incrementer `{CO, sum} = opA + opB` (W = sum width; "
+            "do NOT expand multiple off-critical-path adders into CSA, which risks exceeding the +10% area guardrail) as a TRUE PARALLEL 2-segment Carry-Select "
+            "using L = W/2 and H = W - L (binding BOTH full W-bit operands first so no MSB is dropped, and sizing `lo_sum` to EXACTLY L bits, NOT L+1): "
+            "`wire [W-1:0] csa_a = opA; wire [W-1:0] csa_b = opB; "
+            "wire [L-1:0] lo_sum; wire lo_co; assign {lo_co, lo_sum} = {1'b0, csa_a[L-1:0]} + {1'b0, csa_b[L-1:0]}; "
+            "wire [H:0] hi0 = {1'b0, csa_a[W-1:L]} + {1'b0, csa_b[W-1:L]}; "
+            "wire [H:0] hi1 = {1'b0, csa_a[W-1:L]} + {1'b0, csa_b[W-1:L]} + 1'b1; "
+            "assign {CO, sum} = {(lo_co ? hi1 : hi0), lo_sum};` "
+            "(NEVER serialize `hi1 = hi0 + 1`, NEVER use `(a+b) >> L` which truncates carry to 0 in Verilog, NEVER size `lo_sum` to L+1 bits, "
+            "and verify `{hi_sel, lo_sum}` total width `H+1+L` equals LHS `{CO, sum}` width `W+1` exactly)."
         )
     anti_dup = ""
     if compact:
@@ -180,27 +229,41 @@ def build_prompt(source, profile, rule, feedback, mode):
             "Yosys ALREADY deletes unused/duplicate registers automatically — do NOT repeat dead-register cleanup! "
             "Apply a real active-datapath change (factor shared enables, move mux before adder, recode counter/decode, or restructure carry)."
         )
+    unproven_section = ""
+    ver_err_type = str(ver.get("error_type") or "").lower()
+    ver_status = str(ver.get("status") or "").lower()
+    last_hist_err = str((recent[-1].get("error_type") if recent else "") or "").lower()
+    if ver_err_type == "unproven" or ver_status == "timeout" or last_hist_err == "unproven":
+        unproven_section = (
+            "\nFORMAL PROVABILITY FEEDBACK: The previous candidate altered datapath/register structure too deeply for formal induction to prove within budget (unproven/timeout). "
+            "Keep original register boundaries, pipeline stages, and state encoding intact, and apply localized, step-by-step algebraically equivalent rewrites "
+            "(e.g. replace each constant multiply in-place with shift-add without deeply re-associating across unrelated terms or registers) so formal equivalence proves quickly."
+        )
     reasoner_hint = ""
     if feedback.get("use_reasoner"):
         reasoner_hint = "\nKeep reasoning concise; output JSON with keys strategy, semantic_risks, rtl."
+    # Place static prefix (instructions + profile + contracts + hints + RTL) first to maximize LLM KV prefix cache hits,
+    # and place per-iteration dynamic fields (mode, rule, feedback, critical path, counterexample) in the suffix.
     prompt = (
-        f"Optimize composite hardware score: 0.5*area_reduction + 0.3*delay_reduction with delay <= delay_limit. Mode: {mode}.\n"
+        "Optimize composite hardware score: 0.5*area_reduction + 0.3*delay_reduction with delay <= delay_limit.\n"
         "Preserve exact top-level ports (order/names/widths/signedness), parameters, arithmetic/X semantics, reset/clock/enable, and every observable cycle. "
         "Self-contained synthesizable Verilog/SV only; no blackboxes or simulation tasks.\n"
-        f"Profile: {json.dumps(compact_profile, ensure_ascii=False)}\n"
-        f"Primary strategy: {rule[0]} {rule[1]}: {rule[3]}\n"
-        f"Feedback: {json.dumps(info, ensure_ascii=False, default=str)}"
+        "Return a compact JSON object with keys strategy (<=1 short sentence), semantic_risks (short list), rtl (complete source, omit verbose comments). No markdown.\n"
+        f"Profile: {json.dumps(compact_profile, ensure_ascii=False)}"
         f"{contracts_section}"
         f"{hints_section}"
+        f"{register_guidance}\n"
+        f"RTL:\n{source}\n\n"
+        f"Mode: {mode}\n"
+        f"Primary strategy: {rule[0]} {rule[1]}: {rule[3]}\n"
+        f"Feedback: {json.dumps(info, ensure_ascii=False, default=str)}"
         f"{cp_section}"
         f"{cex_section}"
-        f"{register_guidance}"
         f"{timing_guidance}"
         f"{plateau_section}"
+        f"{unproven_section}"
         f"{anti_dup}"
-        f"{reasoner_hint}\n"
-        "Return JSON object with keys strategy, semantic_risks, rtl (complete source). No markdown.\n"
-        f"RTL:\n{source}"
+        f"{reasoner_hint}"
     )
     reference_rtl = feedback.get("reference_rtl")
     if mode in ("repair", "timing_repair") and isinstance(reference_rtl, str) and reference_rtl.strip():
@@ -319,6 +382,29 @@ class Optimizer:
             parent = digest(src)
             if p["netlist_status"] == "error":
                 return result("error", error_type="parent_analysis_error", error_log=p.get("error"))
+            # Preserve baseline structural hints while still at low gain (< 0.02), so a partial
+            # rewrite that alters surface syntax never drops key optimization opportunities.
+            best_hw_val = fb.get("best_hw_score", 0.0)
+            golden_rtl_str = fb.get("golden_rtl")
+            if (
+                isinstance(best_hw_val, (int, float))
+                and best_hw_val < 0.02
+                and isinstance(golden_rtl_str, str)
+                and golden_rtl_str.strip()
+            ):
+                golden_path = Path(golden_rtl_str).resolve()
+                if golden_path != path and golden_path.is_file():
+                    gp = self.profile(golden_path, top)
+                    g_hints = gp.get("structural_hints") or []
+                    if g_hints:
+                        cur_hints = list(p.get("structural_hints") or [])
+                        merged_hints = list(cur_hints)
+                        for gh in g_hints:
+                            if gh not in merged_hints:
+                                merged_hints.append(gh)
+                        if len(merged_hints) > len(cur_hints):
+                            p = dict(p)
+                            p["structural_hints"] = merged_hints
             self.seen.add((scope, parent))
             self.seen_ids.setdefault((scope, parent), "parent")
 
@@ -380,11 +466,16 @@ class Optimizer:
                     client_kwargs["timeout"] = max(timeout, 180)
                     model_used = reasoner_model
 
-                # Lightweight dual-candidate rescue (parallel chat calls across 2 distinct rule families;
-                # hybrid mode when in repair/timing_repair: branch A repairs current candidate while branch B explores fresh from best.v)
+                # Lightweight dual-candidate parallel sampling (2 concurrent chat calls):
+                # - dual_focus (heavy-FF iter 1 or delay_polish): pair top-2 aligned rules at T=0.35 & T=0.65 to boost hit rate without extra wall time
+                # - hybrid repair/timing_repair: branch A repairs current candidate while branch B explores fresh from best.v
+                # - general 0-gain rescue: pair 2 maximally diverse rule families
                 if fb.get("dual_rescue") and fb.get("variant") != "fixed" and len(ranked) > 1 and not fb.get("use_reasoner"):
-                    r0_tags = set(rule[2])
-                    rule_b = min(ranked[1:6], key=lambda r: len(set(r[2]) & r0_tags))
+                    if fb.get("dual_focus") or mode == "delay_polish":
+                        rule_b = ranked[1]
+                    else:
+                        r0_tags = set(rule[2])
+                        rule_b = min(ranked[1:6], key=lambda r: len(set(r[2]) & r0_tags))
                     self.attempts[(scope, parent, rule_b[0])] = self.attempts.get((scope, parent, rule_b[0]), 0) + 1
                     self.rule_attempts[(scope, rule_b[0])] = self.rule_attempts.get((scope, rule_b[0]), 0) + 1
                     p_a = build_prompt(src, p, rule, fb, mode)
@@ -398,8 +489,12 @@ class Optimizer:
                         p_b = build_prompt(fresh_src, fresh_p, rule_b, fb_b, "explore")
                     else:
                         p_b = build_prompt(src, p, rule_b, fb, mode)
-                    kw_a = dict(client_kwargs, temperature=max(0.35, min(0.55, temp)))
-                    kw_b = dict(client_kwargs, temperature=min(0.85, temp + 0.2))
+                    if fb.get("dual_focus") or mode == "delay_polish":
+                        kw_a = dict(client_kwargs, temperature=0.35)
+                        kw_b = dict(client_kwargs, temperature=0.65)
+                    else:
+                        kw_a = dict(client_kwargs, temperature=max(0.35, min(0.55, temp)))
+                        kw_b = dict(client_kwargs, temperature=min(0.85, temp + 0.2))
 
                     def _call_one(pr, kw, r_item):
                         try:
@@ -499,7 +594,9 @@ class Optimizer:
                 source = "llm"
 
                 # Duplicate recovery: retry once with the next highest-ranked rule before giving up.
-                if (scope, digest(candidate)) in self.seen and fb.get("variant") != "fixed" and len(ranked) > 1:
+                # Skip costly duplicate retries when carrying a full reference_rtl repair prompt.
+                skip_dup_retry = mode in ("repair", "timing_repair") and bool(fb.get("reference_rtl"))
+                if (scope, digest(candidate)) in self.seen and fb.get("variant") != "fixed" and len(ranked) > 1 and not skip_dup_retry:
                     retry_rule = ranked[1]
                     retry_rid = retry_rule[0]
                     self.attempts[(scope, parent, retry_rid)] = self.attempts.get((scope, parent, retry_rid), 0) + 1

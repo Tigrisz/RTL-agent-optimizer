@@ -463,6 +463,269 @@ class TestController(unittest.TestCase):
         self.assertTrue(seen_rtl[2].endswith("best.v"))
         self.assertEqual(state.records[2]["decision"], "accepted")
 
+    def test_delay_polish_triggers_on_sequential_adder_critical_path(self):
+        workdir = os.path.join(WORK, "adder_cp_polish")
+        ctrl = Controller(
+            workdir=workdir, case="acp", top="opt_top", design_id="t9",
+            backend="custom", max_iters=2, patience=4, log=lambda _m: None,
+        )
+        seen_fb = []
+
+        def fake_opt(current_rtl, feedback, context, history_path, backend):
+            seen_fb.append(dict(feedback or {}))
+            idx = len(seen_fb)
+            cand = os.path.join(workdir, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        eval_seq = [
+            {"status": "success", "area": 400.0, "delay": 0.55, "delay_unit": "ns", "delay_ltp": 19, "seq_area_ratio": 0.45,
+             "critical_path": {"start": "NEG_DIV[1]", "end": "$wreduce$1.Y", "length": 19}, "timing_met": True, "cell_count": 200},
+            {"status": "success", "area": 398.0, "delay": 0.535, "delay_unit": "ns", "delay_ltp": 19, "seq_area_ratio": 0.45,
+             "critical_path": {"start": "NEG_DIV[1]", "end": "$wreduce$1.Y", "length": 19}, "timing_met": True, "cell_count": 198},
+            {"status": "success", "area": 401.0, "delay": 0.45, "delay_unit": "ns", "delay_ltp": 16, "seq_area_ratio": 0.45,
+             "critical_path": {"start": "NEG_DIV[1]", "end": "$wreduce$1.Y", "length": 16}, "timing_met": True, "cell_count": 202},
+        ]
+        ctrl.optimizer = fake_opt
+        ctrl.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl.evaluator = lambda r, cst=None: eval_seq.pop(0)
+        state = ctrl.run(self.rtl)
+        self.assertTrue(seen_fb[1].get("delay_polish"))
+        self.assertGreater(state.best["hw_score"], 0.05)
+
+        # FF-dominated circuit (seq_area_ratio >= 0.60) with tiny area gain (< 10%)
+        # must NOT prematurely fire adder_cp_polish before FF area reduction.
+        workdir_hi = os.path.join(WORK, "adder_cp_polish_hi_ff")
+        ctrl_hi = Controller(
+            workdir=workdir_hi, case="acphi", top="opt_top", design_id="t9b",
+            backend="custom", max_iters=2, patience=4, log=lambda _m: None,
+        )
+        seen_fb_hi = []
+
+        def fake_opt_hi(current_rtl, feedback, context, history_path, backend):
+            seen_fb_hi.append(dict(feedback or {}))
+            idx = len(seen_fb_hi)
+            cand = os.path.join(workdir_hi, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        eval_seq_hi = [
+            {"status": "success", "area": 1000.0, "delay": 0.90, "delay_unit": "ns", "delay_ltp": 33, "seq_area_ratio": 0.77,
+             "critical_path": {"start": "pipe_a[0]", "end": "$alu.CO[15]", "length": 33}, "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 998.0, "delay": 0.90, "delay_unit": "ns", "delay_ltp": 33, "seq_area_ratio": 0.77,
+             "critical_path": {"start": "pipe_a[0]", "end": "$alu.CO[15]", "length": 33}, "timing_met": True, "cell_count": 299},
+            {"status": "success", "area": 830.0, "delay": 0.89, "delay_unit": "ns", "delay_ltp": 33, "seq_area_ratio": 0.72,
+             "critical_path": {"start": "pipe_a[0]", "end": "$alu.CO[15]", "length": 33}, "timing_met": True, "cell_count": 240},
+        ]
+        ctrl_hi.optimizer = fake_opt_hi
+        ctrl_hi.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl_hi.evaluator = lambda r, cst=None: eval_seq_hi.pop(0)
+        ctrl_hi.run(self.rtl)
+        self.assertFalse(seen_fb_hi[1].get("delay_polish"))
+
+    def test_parallel_high_roi_selection_and_timing_explosion_guard(self):
+        # 1) Heavy-FF iter-1 runs dual_focus parallel and picks strictly higher hw_score from alt_candidate
+        #    even when primary was already accepted with tiny gain; then delay_polish runs dual_focus parallel
+        #    and on failure early-stops cleanly (high_gain_converged) without costly serial repair.
+        workdir1 = os.path.join(WORK, "dp_parallel_select")
+        ctrl1 = Controller(
+            workdir=workdir1, case="dpp", top="opt_top", design_id="t10",
+            backend="custom", max_iters=4, patience=4, log=lambda _m: None,
+        )
+        seen_fb1 = []
+
+        def fake_opt1(current_rtl, feedback, context, history_path, backend):
+            seen_fb1.append(dict(feedback or {}))
+            idx = len(seen_fb1)
+            cand = os.path.join(workdir1, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            res = {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+            if idx == 1:
+                alt = os.path.join(workdir1, "cand_1_alt.v")
+                with open(alt, "w", encoding="utf-8") as fh:
+                    fh.write(RTL)
+                res["alt_candidate"] = {"candidate_path": alt, "run_id": "r1_alt", "strategy": "s1_alt"}
+            return res
+
+        ver1 = [
+            {"status": "success", "equivalent": True},  # it1 primary (tiny gain)
+            {"status": "success", "equivalent": True},  # it1 alt (strong FF reduction)
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex_dp"},
+        ]
+        ev1 = [
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 33, "seq_area": 700.0, "seq_area_ratio": 0.70, "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 998.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 33, "seq_area": 700.0, "seq_area_ratio": 0.70, "timing_met": True, "cell_count": 299},
+            {"status": "success", "area": 830.0, "delay": 0.99, "delay_unit": "ns", "delay_ltp": 31, "seq_area": 540.0, "seq_area_ratio": 0.65, "timing_met": True, "cell_count": 240},
+        ]
+        ctrl1.optimizer = fake_opt1
+        ctrl1.verifier = lambda g, c, cfg=None: ver1.pop(0)
+        ctrl1.evaluator = lambda r, cst=None: ev1.pop(0)
+        st1 = ctrl1.run(self.rtl)
+        self.assertTrue(seen_fb1[0].get("dual_rescue") and seen_fb1[0].get("dual_focus"))
+        self.assertEqual(st1.records[0]["run_id"], "r1_alt")  # strictly higher alt_candidate won!
+        self.assertTrue(seen_fb1[1].get("delay_polish") and seen_fb1[1].get("dual_rescue") and seen_fb1[1].get("dual_focus"))
+        self.assertEqual(st1.stop_reason, "high_gain_converged")
+        self.assertEqual(len(st1.records), 2)
+
+        # 2) Deep comb chain (ltp > 80) must NOT fire comb_arith_polish
+        workdir_deep = os.path.join(WORK, "deep_comb_guard")
+        ctrl_deep = Controller(
+            workdir=workdir_deep, case="dcg", top="opt_top", design_id="t10b",
+            backend="custom", max_iters=2, patience=4, log=lambda _m: None,
+        )
+        seen_fb_deep = []
+
+        def fake_opt_deep(current_rtl, feedback, context, history_path, backend):
+            seen_fb_deep.append(dict(feedback or {}))
+            idx = len(seen_fb_deep)
+            cand = os.path.join(workdir_deep, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ev_deep = [
+            {"status": "success", "area": 780.0, "delay": 3.20, "delay_unit": "ns", "delay_ltp": 117, "seq_area_ratio": 0.0, "timing_met": True, "cell_count": 680},
+            {"status": "success", "area": 710.0, "delay": 3.24, "delay_unit": "ns", "delay_ltp": 104, "seq_area_ratio": 0.0, "timing_met": True, "cell_count": 600},
+            {"status": "success", "area": 710.0, "delay": 3.24, "delay_unit": "ns", "delay_ltp": 104, "seq_area_ratio": 0.0, "timing_met": True, "cell_count": 600},
+        ]
+        ctrl_deep.optimizer = fake_opt_deep
+        ctrl_deep.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl_deep.evaluator = lambda r, cst=None: ev_deep.pop(0)
+        ctrl_deep.run(self.rtl)
+        self.assertFalse(seen_fb_deep[1].get("delay_polish"))
+
+        # 3) Timing explosion (>1.5x limit) must NOT enter timing_repair, and 0-gain runs full max_iters=5
+        workdir2 = os.path.join(WORK, "explode_guard")
+        ctrl2 = Controller(
+            workdir=workdir2, case="eg", top="opt_top", design_id="t11",
+            backend="custom", max_iters=5, patience=4, log=lambda _m: None,
+        )
+        seen_fb2 = []
+
+        def fake_opt2(current_rtl, feedback, context, history_path, backend):
+            seen_fb2.append((current_rtl, dict(feedback or {})))
+            idx = len(seen_fb2)
+            cand = os.path.join(workdir2, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ev2 = [
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 300},  # limit=1.35
+            {"status": "success", "area": 750.0, "delay": 2.50, "delay_unit": "ns", "timing_met": False, "cell_count": 200}, # >1.5x limit -> NO timing_repair!
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 900.0, "delay": 0.95, "delay_unit": "ns", "timing_met": True, "cell_count": 260},  # it5 breaks zero!
+        ]
+        ctrl2.optimizer = fake_opt2
+        ctrl2.verifier = lambda g, c, cfg=None: {"status": "success", "equivalent": True}
+        ctrl2.evaluator = lambda r, cst=None: ev2.pop(0)
+        st2 = ctrl2.run(self.rtl)
+        self.assertFalse(seen_fb2[1][1].get("timing_repair"))
+        self.assertTrue(seen_fb2[1][0].endswith("best.v"))
+        self.assertEqual(len(st2.records), 5)
+        self.assertEqual(st2.records[4]["decision"], "accepted")
+
+        # 4) Ultra-high gain (>=0.05) with delay_polish_done must NOT enter redundant repair on verify fail;
+        #    it must revert to best.v and stop immediately with high_gain_converged, and feedback carries best_hw_score.
+        workdir3 = os.path.join(WORK, "hi_gain_no_repair")
+        ctrl3 = Controller(
+            workdir=workdir3, case="hgnr", top="opt_top", design_id="t12",
+            backend="custom", max_iters=5, patience=4, log=lambda _m: None,
+        )
+        seen_fb3 = []
+
+        def fake_opt3(current_rtl, feedback, context, history_path, backend):
+            seen_fb3.append(dict(feedback or {}))
+            idx = len(seen_fb3)
+            cand = os.path.join(workdir3, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ver3 = [
+            {"status": "success", "equivalent": True},
+            {"status": "success", "equivalent": True},
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex_post_dp"},
+        ]
+        ev3 = [
+            {"status": "success", "area": 1000.0, "delay": 1.0, "delay_unit": "ns", "delay_ltp": 33, "seq_area_ratio": 0.70, "timing_met": True, "cell_count": 300},
+            {"status": "success", "area": 830.0, "delay": 0.99, "delay_unit": "ns", "delay_ltp": 31, "seq_area_ratio": 0.65, "timing_met": True, "cell_count": 240},
+            {"status": "success", "area": 850.0, "delay": 0.76, "delay_unit": "ns", "delay_ltp": 24, "seq_area_ratio": 0.63, "timing_met": True, "cell_count": 250},
+        ]
+        ctrl3.optimizer = fake_opt3
+        ctrl3.verifier = lambda g, c, cfg=None: ver3.pop(0)
+        ctrl3.evaluator = lambda r, cst=None: ev3.pop(0)
+        st3 = ctrl3.run(self.rtl)
+        self.assertGreater(seen_fb3[1].get("best_hw_score", 0.0), 0.08)
+        self.assertGreater(seen_fb3[2].get("best_hw_score", 0.0), 0.14)
+        self.assertEqual(st3.stop_reason, "high_gain_converged")
+        self.assertEqual(len(st3.records), 3)  # stopped immediately at it3 without wasting it4 repair!
+
+        # 5) Every repair round (both at zero gain and post-positive-gain) attaches best.v as reference_rtl
+        #    so first-round repairs always have ground-truth reference semantics.
+        workdir4 = os.path.join(WORK, "ref_rtl_guard")
+        ctrl4 = Controller(
+            workdir=workdir4, case="rrg", top="opt_top", design_id="t13",
+            backend="custom", max_iters=4, patience=4, log=lambda _m: None,
+        )
+        seen_fb4 = []
+
+        def fake_opt4(current_rtl, feedback, context, history_path, backend):
+            seen_fb4.append(dict(feedback or {}))
+            idx = len(seen_fb4)
+            cand = os.path.join(workdir4, f"cand_{idx}.v")
+            with open(cand, "w", encoding="utf-8") as fh:
+                fh.write(RTL)
+            return {
+                "status": "success", "candidate_path": cand, "strategy": f"s{idx}",
+                "run_id": f"r{idx}", "is_mock": False, "is_duplicate": False,
+            }
+
+        ver4 = [
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex1"},
+            {"status": "success", "equivalent": True},
+            {"status": "failed", "equivalent": False, "error_type": "not_equivalent", "error_log": "cex2"},
+            {"status": "success", "equivalent": True},
+        ]
+        ev4 = [
+            {"status": "success", "area": 100.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 50},
+            {"status": "success", "area": 95.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 48},
+            {"status": "success", "area": 95.0, "delay": 1.0, "delay_unit": "ns", "timing_met": True, "cell_count": 48},
+        ]
+        ctrl4.optimizer = fake_opt4
+        ctrl4.verifier = lambda g, c, cfg=None: ver4.pop(0)
+        ctrl4.evaluator = lambda r, cst=None: ev4.pop(0)
+        ctrl4.run(self.rtl)
+        # it2 is round-1 repair while best_hw_score == 0.0 -> MUST include reference_rtl
+        self.assertTrue(seen_fb4[1].get("repair"))
+        self.assertTrue(bool(seen_fb4[1].get("reference_rtl")))
+        # it4 is round-1 repair after best_hw_score > 0.0 -> MUST ALSO include reference_rtl
+        self.assertTrue(seen_fb4[3].get("repair"))
+        self.assertTrue(bool(seen_fb4[3].get("reference_rtl")))
+
 
 if __name__ == "__main__":
     unittest.main()

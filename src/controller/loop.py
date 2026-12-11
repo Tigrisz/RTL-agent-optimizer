@@ -212,7 +212,13 @@ class Controller:
         same_metric_streak = 0
         near_zero_streak = 0
         base_cells = (baseline_eval or {}).get("cell_count")
+        base_seq_ratio = (baseline_eval or {}).get("seq_area_ratio")
+        base_seq_area = (baseline_eval or {}).get("seq_area")
         is_tiny = isinstance(base_cells, int) and base_cells <= 35
+        is_heavy_ff = (
+            isinstance(base_seq_ratio, (int, float)) and base_seq_ratio >= 0.60
+            and isinstance(base_seq_area, (int, float)) and base_seq_area >= 400.0
+        )
 
         for i in range(1, self.max_iters + 1):
             if time.time() - started > self.time_budget_s:
@@ -223,7 +229,17 @@ class Controller:
             use_reasoner = False
             use_dual_rescue = False
             call_feedback = feedback
-            if (self.backend == "custom" and self.reasoner_fallback
+            if self.backend == "custom" and i == 1 and is_heavy_ff:
+                # 重度 FF 流水线首轮直接并发 2 路（低温稳健 + 中温积极）抢占 -15~30% FF 瘦身，不增壁钟耗时
+                use_dual_rescue = True
+                call_feedback = {"baseline": state.baseline, "dual_rescue": True, "dual_focus": True}
+            elif self.backend == "custom" and in_delay_polish and feedback is not None:
+                # 高价值 delay_polish 并发 2 路生成并行 Carry-Select，单轮壁钟时间直接拉高命中率并择优录用
+                use_dual_rescue = True
+                call_feedback = dict(feedback)
+                call_feedback["dual_rescue"] = True
+                call_feedback["dual_focus"] = True
+            elif (self.backend == "custom" and self.reasoner_fallback
                     and reasoner_calls < self.max_reasoner_calls
                     and feedback is not None
                     and best_hw_score <= 0.0):
@@ -312,7 +328,12 @@ class Controller:
                 no_improve += 1
                 tried.append(res.get("strategy"))
                 feedback = self._feedback(res, None, None, state, tried)
-                if no_improve >= self.patience:
+                effective_patience = (
+                    max(self.patience, self.max_iters)
+                    if (self.backend == "custom" and best_hw_score <= 0.0 and self.max_iters <= 6)
+                    else self.patience
+                )
+                if no_improve >= effective_patience:
                     stop_reason = "no_improve"
                     break
                 if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
@@ -331,7 +352,12 @@ class Controller:
                 consecutive_timing_repair = 0
                 no_improve += 1
                 feedback = self._feedback(res, None, None, state, tried)
-                if no_improve >= self.patience:
+                effective_patience = (
+                    max(self.patience, self.max_iters)
+                    if (self.backend == "custom" and best_hw_score <= 0.0 and self.max_iters <= 6)
+                    else self.patience
+                )
+                if no_improve >= effective_patience:
                     stop_reason = "no_improve"
                     break
                 if is_tiny and best_hw_score > 0.0 and no_improve >= 2:
@@ -392,9 +418,9 @@ class Controller:
                 max_area_ratio=self.max_area_ratio,
             )
 
-            # ---- 双候选救援备选验证（零额外 LLM token）：主候选未 accepted 时自动验证备选候选 ----
+            # ---- 双路并发备选全量本地择优（零额外 LLM token）：只要存在 alt_candidate 即本地验证评估并取 hw_score 更高者 ----
             alt = res.get("alt_candidate") if isinstance(res, dict) else None
-            if (decision != "accepted" and isinstance(alt, dict) and alt.get("candidate_path")
+            if (isinstance(alt, dict) and alt.get("candidate_path")
                     and self.verifier is not None):
                 try:
                     ver2 = (
@@ -424,11 +450,18 @@ class Controller:
                     base_area=base_area,
                     max_area_ratio=self.max_area_ratio,
                 )
-                take_alt = (
-                    dec2 == "accepted"
-                    or (ok2 and not verified_ok)
-                    or (ok2 and verified_ok and hw2 is not None and (hw_score is None or hw2 > hw_score))
-                )
+                if decision == "accepted":
+                    take_alt = (
+                        dec2 == "accepted"
+                        and hw2 is not None
+                        and (hw_score is None or hw2 > hw_score)
+                    )
+                else:
+                    take_alt = (
+                        dec2 == "accepted"
+                        or (ok2 and not verified_ok)
+                        or (ok2 and verified_ok and hw2 is not None and (hw_score is None or hw2 > hw_score))
+                    )
                 if take_alt:
                     res = dict(res)
                     res["candidate_path"] = alt["candidate_path"]
@@ -477,33 +510,46 @@ class Controller:
                 if isinstance(rec["area"], (int, float)) and isinstance(rec["delay"], (int, float)):
                     seen_metrics.add((round(float(rec["area"]), 4),
                                       round(float(rec["delay"]), 4)))
-                # 二阶段延时打磨：仅在高价值 FF 主导大电路（seq_area_ratio >= 0.45，面积降幅 >= 10%，ltp >= 20）触发 1 轮，避免组合链风险追打
+                # 二阶段延时打磨（单轮并发 2 路择优，失败直接回退 best_path，稳赚不赔）：
+                # 1) FF 主导大电路大幅降面积后（seq_area_ratio >= 0.45，面积降幅 >= 10%，ltp >= 20）；
+                # 2) 中等时序电路关键路径明显落在加法/ALU 链（0.25 <= seq_area_ratio < 0.60，16 <= ltp <= 45，延时降幅 < 8%）；
+                #    注意：FF 重度主导电路（seq_area_ratio >= 0.60）须先通过途径 1 完成 FF 瘦身（a_gain >= 10%）再进 delay_polish，避免微小改动提前抢跑。
+                # 3) 组合宽单级算术链存在深进位关键路径（seq_area_ratio < 0.1，35 <= ltp <= 80，best_hw >= 0.025，延时降幅 < 25%）；
+                #    上限 ltp <= 80 排除 >80 级超深串行恢复/迭代链，避免无效烧 token。
                 b_area_v = (baseline_eval or {}).get("area")
                 b_delay_v = (baseline_eval or {}).get("delay")
                 c_ltp = ev.get("delay_ltp") if isinstance(ev, dict) else None
                 seq_ratio = (ev.get("seq_area_ratio") if isinstance(ev, dict) else None)
                 if seq_ratio is None and isinstance(baseline_eval, dict):
                     seq_ratio = baseline_eval.get("seq_area_ratio")
+                cp_dict = (ev.get("critical_path") if isinstance(ev, dict) else None) or {}
+                cp_text = f"{cp_dict.get('start', '')} {cp_dict.get('end', '')}".lower()
+                is_adder_cp = any(tok in cp_text for tok in ("alu", "add", "sub", "wreduce", ".co"))
                 if (not delay_polish_done
-                        and isinstance(seq_ratio, (int, float)) and seq_ratio >= 0.45
+                        and isinstance(seq_ratio, (int, float))
                         and isinstance(b_area_v, (int, float)) and b_area_v > 0
                         and isinstance(b_delay_v, (int, float)) and b_delay_v > 0
                         and isinstance(rec["area"], (int, float))
                         and isinstance(rec["delay"], (int, float))
-                        and isinstance(c_ltp, int) and c_ltp >= 20):
+                        and isinstance(c_ltp, int)):
                     a_gain = (b_area_v - rec["area"]) / float(b_area_v)
                     d_gain = (b_delay_v - rec["delay"]) / float(b_delay_v)
-                    if a_gain >= 0.10 and d_gain < 0.08:
+                    ff_area_polish = (seq_ratio >= 0.45 and c_ltp >= 20 and a_gain >= 0.10 and d_gain < 0.08)
+                    adder_cp_polish = (0.25 <= seq_ratio < 0.60 and 16 <= c_ltp <= 45 and d_gain < 0.08 and is_adder_cp)
+                    comb_arith_polish = (seq_ratio < 0.1 and 35 <= c_ltp <= 80 and best_hw_score >= 0.025 and d_gain < 0.25)
+                    if ff_area_polish or adder_cp_polish or comb_arith_polish:
                         delay_polish = True
                         delay_polish_done = True
             elif in_delay_polish:
-                # delay_polish 失败后直接回到已验证最优 best_path，不再追加 repair，确保稳赚不赔
+                # delay_polish 已使用双路并发择优；两路均未达标则直接回到已验证最优 best_path，不再追加昂贵串行 repair
                 current_rtl = best_path
                 consecutive_verify_fail = 0
                 consecutive_timing_repair = 0
                 no_improve += 1
                 same_metric_streak = 0
-            elif decision == "rejected_verify" and consecutive_verify_fail < (1 if best_hw_score >= 0.03 else 2):
+            elif (decision == "rejected_verify"
+                  and consecutive_verify_fail < (1 if best_hw_score >= 0.03 else 2)
+                  and not (best_hw_score >= 0.05 and delay_polish_done)):
                 # 定点修复：把被拒的候选当作下一轮输入，只针对反例修补。
                 consecutive_verify_fail += 1
                 consecutive_timing_repair = 0
@@ -513,50 +559,60 @@ class Controller:
                 no_improve += 1
                 same_metric_streak = 0
                 near_zero_streak = 0
-            elif (verified_ok
-                  and ev is not None
-                  and ev.get("status") == "success"
-                  and rec["area"] is not None
-                  and consecutive_timing_repair < 1
-                  and ((decision == "rejected_timing" and (best_area is None or rec["area"] < best_area))
-                       or (decision == "rejected_metric" and best_area is not None and rec["area"] <= best_area * 0.95))):
-                # Pareto 踏板：等价候选面积明显缩小（或降幅 >= 5%）但延时未达最优，给 1 轮在保留面积收益基础上压缩关键路径的机会
-                consecutive_timing_repair += 1
-                consecutive_verify_fail = 0
-                current_rtl = res["candidate_path"]
-                timing_repair = True
-                no_improve += 1
-                same_metric_streak = 0
-                near_zero_streak = 0
             else:
-                # 其它失败（超时、语法错、指标不达标）直接回到最优版本
-                current_rtl = best_path
-                consecutive_verify_fail = 0
-                consecutive_timing_repair = 0
-                no_improve += 1
-                if (verified_ok and isinstance(rec["area"], (int, float))
-                        and isinstance(rec["delay"], (int, float))):
-                    m_key = (round(float(rec["area"]), 4), round(float(rec["delay"]), 4))
-                    if m_key in seen_metrics:
-                        same_metric_streak += 1
-                    else:
-                        seen_metrics.add(m_key)
-                        same_metric_streak = 0
-                    if hw_score is not None and (
-                        (best_hw_score <= 0.0 and abs(hw_score) <= 0.005)
-                        or (best_hw_score > 0.0 and abs(hw_score - best_hw_score) <= 0.003)
-                    ):
-                        near_zero_streak += 1
-                    else:
-                        near_zero_streak = 0
-                else:
+                delay_lim_val = (eval_constraints or {}).get("delay_limit")
+                timing_exploded = (
+                    isinstance(delay_lim_val, (int, float))
+                    and delay_lim_val > 0
+                    and isinstance(rec["delay"], (int, float))
+                    and rec["delay"] > delay_lim_val * 1.5
+                )
+                if (verified_ok
+                        and ev is not None
+                        and ev.get("status") == "success"
+                        and rec["area"] is not None
+                        and consecutive_timing_repair < 1
+                        and not timing_exploded
+                        and ((decision == "rejected_timing" and (best_area is None or rec["area"] < best_area))
+                             or (decision == "rejected_metric" and best_area is not None and rec["area"] <= best_area * 0.95))):
+                    # Pareto 踏板：等价候选面积明显缩小且延时未严重爆表（<= 1.5x limit），给 1 轮压缩关键路径机会
+                    consecutive_timing_repair += 1
+                    consecutive_verify_fail = 0
+                    current_rtl = res["candidate_path"]
+                    timing_repair = True
+                    no_improve += 1
                     same_metric_streak = 0
                     near_zero_streak = 0
+                else:
+                    # 其它失败（超时、语法错、指标不达标或严重拆流水线爆延时）直接回到最优版本
+                    current_rtl = best_path
+                    consecutive_verify_fail = 0
+                    consecutive_timing_repair = 0
+                    no_improve += 1
+                    if (verified_ok and isinstance(rec["area"], (int, float))
+                            and isinstance(rec["delay"], (int, float))):
+                        m_key = (round(float(rec["area"]), 4), round(float(rec["delay"]), 4))
+                        if m_key in seen_metrics:
+                            same_metric_streak += 1
+                        else:
+                            seen_metrics.add(m_key)
+                            same_metric_streak = 0
+                        if hw_score is not None and (
+                            (best_hw_score <= 0.0 and abs(hw_score) <= 0.005)
+                            or (best_hw_score > 0.0 and abs(hw_score - best_hw_score) <= 0.003)
+                        ):
+                            near_zero_streak += 1
+                        else:
+                            near_zero_streak = 0
+                    else:
+                        same_metric_streak = 0
+                        near_zero_streak = 0
 
             tried.append(res.get("strategy"))
             state.add(rec)
             self.log(f"    {decision}：{reason}")
             reference_text = ""
+            # 只要进入 repair 或 timing_repair 一律附带 best.v 作为参考 RTL，显著提升修复命中率（重复调用保护已在 optimizer 侧封死大 Prompt 二次重试）
             if repair or timing_repair:
                 try:
                     with open(best_path, encoding="utf-8") as fh:
@@ -576,7 +632,12 @@ class Controller:
                     and best_area <= self.target_area:
                 stop_reason = "target_area"
                 break
-            if no_improve >= self.patience:
+            effective_patience = (
+                max(self.patience, self.max_iters)
+                if (self.backend == "custom" and best_hw_score <= 0.0 and self.max_iters <= 6)
+                else self.patience
+            )
+            if no_improve >= effective_patience:
                 stop_reason = "no_improve"
                 break
             if is_tiny and best_hw_score > 0.0 and (no_improve >= 2 or (i >= 3 and no_improve >= 1)):
@@ -652,11 +713,13 @@ class Controller:
                   reference_rtl="", metric_plateau=False):
         missing = [name for name, value in (("verify", ver), ("evaluate", ev))
                    if value is None]
+        best_hw = (state.best or {}).get("hw_score") if isinstance(state.best, dict) else 0.0
         payload = {
             "repair": repair,
             "timing_repair": timing_repair,
             "delay_polish": bool(delay_polish),
             "metric_plateau": bool(metric_plateau),
+            "best_hw_score": float(best_hw) if isinstance(best_hw, (int, float)) else 0.0,
             # is_mock 只描述候选是否由模拟后端生成；某个阶段没跑用 missing_stages 表示。
             "is_mock": bool(res.get("is_mock")),
             "missing_stages": missing,
