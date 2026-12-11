@@ -165,3 +165,52 @@ V3.2 沿用 V3 系列的专用策略。前八次尝试优先从官方原始 RTL 
 ```
 
 本地快捷入口为 D:\RTL_optimizer\运行-V3.2.ps1。团队 A 主控可通过 D_ENGINE=v32 使用同一候选生成器。比较口径为原始设计的综合面积和 LTP 上限，顺序逻辑的等价检查使用课程配置下的有界验证和仿真。
+
+## D V4.0
+
+V4 搜索使用通用指令和当前 RTL 的综合网表。模型会看到寄存器组、直接传输关系、输出依赖链、扇出和综合反馈，并根据验证结果切换到修复、降深度或继续缩面积。候选通过团队 B 后由 C 测量，按原始面积和 LTP 比较。A 主控通过 D_ENGINE=v4 使用同一候选生成器。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v4 -Attempts 8 -Budget 40000
+.\scripts\run_v3.ps1 -Version v4-direct -Attempts 8 -Budget 40000
+.\scripts\run_v3.ps1 -Version v4 -RenameRtl -Cases 2,3,5,7 -Attempts 8 -Budget 40000
+```
+
+V4-direct 每轮从同一起点直接让模型生成候选。它与 V4 使用相同的模型、尝试次数、软预算和 B/C 工具。RenameRtl 会改写已知内部标识符并先运行 B，所有候选仍与同一官方 RTL 比较。改名实验衡量标识符敏感性。公开设计的拓扑和功能仍然相同。报告注明原始起点或改名起点，汇总工具分开处理两种输入。
+
+## STA 延时报告
+
+正式实验同时输出面积、Yosys LTP 逻辑深度和 OpenSTA 延时。安装 OpenSTA 并确保 sta 可在 PATH 上找到，或在 tools.env 中设置 OPENSTA_BIN。OpenSTA 读取 C 评估面积时产生的同一份门级网表及 Liberty。默认采用理想单时钟和零外部 I/O 延时，分析输入到输出、输入到寄存器、寄存器到寄存器、寄存器到输出，取可用路径类型的最大值。寄存器终点包含建立时间。默认未加载布线寄生参数。
+
+summary.json 和 verified_summary.json 的 baseline_real_delay_ns 为原始 RTL 的延时。候选字段分别为 strict_best_real_delay_ns 和 real_delay_ns，real_delay_gain_pct 为候选相对于基线的下降比例。每次 STA 的分路径统计及日志路径保存在 C 输出和 recheck.json。验证未通过的候选不会进入 C；缺少时序结果会标明状态，LTP 不会被填入纳秒字段。多时钟设计需要设计专用时序约束。
+
+## D V3.3
+
+V3.3 用面积和 OpenSTA 延时的加权改善率选优。每例相对原始电路分别计算面积和纳秒延时变化，乘以 50 和 30 后相加。保留现有等价性和 LTP 上限检查。独立测评会记录所有尝试的 token 和运行耗时，达到一定改进后可提前结束。这个计算用于本地策略对照，课程实际得分由正式排名决定。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v33 -Attempts 8 -Budget 40000
+```
+
+A 主控可设置 D_ENGINE=v33，按同一面积和 OpenSTA 延时指标选优。显式使用 --delay-unit ns 后，延时上限也以 OpenSTA 纳秒值判断。项目本地 .env.d 的密钥优先于同名环境变量，模板只填写占位符。
+
+## D V3.4
+
+V3.4 在 `opti_demo` 上搜索分组译码、并行进位、流水线切片和除法借位等结构。默认测评把 Yosys 逻辑级数作为诊断值，用等价性、Nangate45 面积和 OpenSTA 延时选优。主控仍会执行显式设置的时序上限。搜索优先比较低成本候选，收益偏小时再用已测候选及面积、纳秒延时反馈请求模型改写。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v34 -Attempts 8 -Budget 40000
+```
+
+独立复验用同一版上游 RTL 和测试平台。`verified_summary.json` 记录逐题面积、逻辑级数、纳秒延时、验证结果及搜索开销。主控可设置 `D_ENGINE=v34`。
+
+## D V3.5
+
+规则根据 RTL 和 Yosys 网表识别电路结构，选择优化提示。候选及修复均由 DeepSeek 生成。搜索从上游 RTL 开始，并根据等价性反例或面积、OpenSTA 延时反馈迭代。只有通过 B 验证、C 测量且综合收益为正的候选会入选。题目无合格候选时交付原始 RTL，保留实际 token 与时间记录。
+
+```powershell
+.\scripts\run_v3.ps1 -Version v35 -Attempts 7 -Budget 32000
+.\scripts\run_v3.ps1 -Version v35 -Attempts 3 -Budget 28000 -Model deepseek-v4-pro -ReasoningEffort low -MaxOutputTokens 9000 -RequestTimeoutSeconds 150
+```
+
+A 主控可设置 `D_ENGINE=v35` 并使用 `custom` 后端。本地 DeepSeek 凭证从 `.env.d` 加载。`verified_summary.json` 按题记录候选来源、面积、布局布线前 OpenSTA 延时、搜索 token 和耗时。多轮实验可汇总各轮的模型候选及累计开销。

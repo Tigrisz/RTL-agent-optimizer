@@ -6,6 +6,7 @@ import time
 import logging
 from functools import lru_cache
 from pathlib import Path
+from .sta import METHOD, measure, timing_ports
 
 
 def _apply_env_file(path: Path, override: bool) -> None:
@@ -96,20 +97,22 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         ys_script = Path(tmpdir) / "run.ys"
+        mapped = Path(tmpdir) / "mapped.v"
         
         # 使用从环境变量读取的 LIBERTY_FILE
         yosys_script_content = f"""
-        read_liberty -ignore_miss_func {LIBERTY_FILE}
-        read_verilog -sv {rtl_path}
+        read_liberty -ignore_miss_func "{LIBERTY_FILE}"
+        read_verilog -sv "{rtl_path}"
         
         synth -top {top_module} -flatten
         
         ltp -noff
         
-        dfflibmap -liberty {LIBERTY_FILE}
-        abc -liberty {LIBERTY_FILE}
+        dfflibmap -liberty "{LIBERTY_FILE}"
+        abc -liberty "{LIBERTY_FILE}"
         
-        stat -liberty {LIBERTY_FILE}
+        stat -liberty "{LIBERTY_FILE}"
+        write_verilog -noattr -noexpr -simple-lhs "{mapped}"
         """
         ys_script.write_text(yosys_script_content)
 
@@ -168,7 +171,17 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
             timing_met = None
             if delay_limit is not None and delay is not None:
                 timing_met = bool(delay <= delay_limit)
-            00
+            try:
+                clock, reset = timing_ports(rtl_content, constraints or {})
+                timing = measure(mapped, LIBERTY_FILE, top_module, clock, reset,
+                                 final_report_path.with_suffix(".sta.log"))
+            except ValueError as exc:
+                timing = dict(real_delay_ns=None, real_delay_status="unsupported",
+                              real_delay_method=METHOD, real_delay_paths_ns={},
+                              real_delay_report_path=None, real_delay_error=str(exc))
+            if delay_limit is not None and (constraints or {}).get("delay_unit") == "ns":
+                actual = timing.get("real_delay_ns")
+                timing_met = actual <= delay_limit if actual is not None else None
             return {
                 "status": "success",
                 "area": area,
@@ -177,7 +190,8 @@ def evaluate(rtl_path: str, constraints: dict) -> dict:
                 "cell_count": cell_count,
                 "cell_area": cell_area,
                 "report_path": str(final_report_path),
-                "runtime": round(time.time() - start_time, 2)
+                "runtime": round(time.time() - start_time, 2),
+                **timing,
             }
 
         except subprocess.TimeoutExpired:

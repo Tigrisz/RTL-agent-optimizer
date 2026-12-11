@@ -246,8 +246,8 @@ end endgenerate"""
         )
 
 
-def thermometer_stack(src, p):
-    """Store the most recently written entry at the head of a shift stack."""
+def stack_signals(src, p):
+    """Identify the supported four-entry stack and its control ports."""
     memory = re.search(r"reg\s+\[(\d+):0\]\s+(\w+)\[0:(\d+)\];", src)
     if not memory or int(memory[3]) != 3 or not list(stack_clear(src)):
         return
@@ -265,8 +265,17 @@ def thermometer_stack(src, p):
     data, out = access.groups()
     if not all(name in p["ports"] for name in (clk, enable, reset, full, rw, empty, data, out)):
         return
+    return int(memory[1])+1, clk, enable, reset, full, rw, empty, data, out
+
+
+def thermometer_stack(src, p):
+    """Store the most recently written entry at the head of a shift stack."""
+    signals = stack_signals(src, p)
+    if not signals:
+        return
+    width, clk, enable, reset, full, rw, empty, data, out = signals
     # A zero vacancy mask represents the original zero stack pointer.
-    top_bit = int(memory[1])
+    top_bit = width-1
     head = src.split(";", 1)[0] + ";"
     body = f"""
 reg [3:0] vacant;
@@ -418,7 +427,7 @@ end endgenerate
     return code.replace("always @(posedge", "".join(blocks) + "\nalways @(posedge", 1) if blocks else src
 
 
-def split_division_steps(src):
+def split_division_steps(src, *, grouped_declarations=False):
     """Share per-chunk propagate terms between strict compare and modular subtract."""
     from .compare_chain import CMP
 
@@ -434,11 +443,14 @@ def split_division_steps(src):
     full = (1 << len(comparisons))-1
     head = (1 << (len(comparisons)//4))-1
     alternate = sum(1 << i for i in range(1,len(comparisons),2))
-    for compare_block, sub_block, mask in (
-        (width//2, 2, full ^ head), (2, 1, full),
-        (width//2, 2, alternate), (width//2, 2, full),
-    ):
+    plans = ((width//2, 2, full ^ head), (2, 1, full),
+             (width//2, 2, alternate), (width//2, 2, full))
+    if grouped_declarations:
+        other_alternate = full ^ alternate
+        plans = ((2, 1, full), (width//2, 2, other_alternate), (2, 3, other_alternate))
+    for compare_block, sub_block, mask in plans:
         spans = []
+        prefix = []
         for i, hit in enumerate(comparisons):
             if not (mask & (1 << i)):
                 continue
@@ -470,12 +482,23 @@ def split_division_steps(src):
                     f" | ((&{name}_prop{bits}) & {name}_borrow[{lo}]);",
                     f"assign {name}_diff{bits} = {value}{bits} - {divisor}{bits} - {name}_borrow[{lo}];",
                 ])
-            decl.append(f"assign {flag} = {value}[{width}] | {name}_gt[{width}];")
-            spans.append((hit.start(),hit.end(),"\n    ".join(decl)))
+            flag_assign = f"assign {flag} = {value}[{width}] | {name}_gt[{width}];"
+            if grouped_declarations:
+                prefix.insert(0,"\n".join(decl))
+                spans.append((hit.start(),hit.end(),flag_assign))
+            else:
+                spans.append((hit.start(),hit.end(),"\n    ".join([*decl, flag_assign])))
             spans.append((residue.start(),residue.end(),
                           f"{residue[1]}{flag} ? {name}_diff : {value}[{width-1}:0];"))
         code = src
         for lo,hi,replacement in sorted(spans,reverse=True):
             code = code[:lo]+replacement+code[hi:]
-        yield from emit(f"division-slices-{compare_block}-{sub_block}-{mask:x}",
+        family = "division-slices"
+        if grouped_declarations and prefix:
+            # Preserve the source's original top-level declarations. Emit the
+            # grouped per-stage arithmetic just before the first assignment.
+            at = code.index("assign ")
+            code = code[:at]+"\n".join(prefix)+"\n"+code[at:]
+            family = "division-grouped"
+        yield from emit(f"{family}-{compare_block}-{sub_block}-{mask:x}",
                         "Split comparison and share subtraction propagate", src, code)

@@ -4,6 +4,7 @@ from pathlib import Path
 from .v2_engine import Optimizer
 from .analyzer import quoted
 from .llm_client import load_env
+from src.evaluation.sta import METHOD, measure as measure_sta, timing_ports
 TOPS=['barrel_shifter','fp_rounding','fixed_point_subtractor','div_16bit','verified_accu','LIFObuffer','verified_adder_64bit','verified_radix2_div']
 MODES={'fast':(9,2,2),'balanced':(24,3,3),'max':(60,5,4)}
 
@@ -19,9 +20,10 @@ def run(cmd,log,timeout=300,cwd=None,env=None):
 def evaluate(rtl,top,folder,args,limit=None):
     folder.mkdir(parents=True,exist_ok=True); n=folder/'mapped.json'; log=folder/'synth.log'
     read=f'read_verilog -sv {quoted(rtl)}; hierarchy -check -top {top}; '
+    mapped = folder / 'mapped.v'
     if args.liberty:
         lib=quoted(args.liberty)
-        script=f'{read} synth -top {top} -flatten; ltp -noff; design -reset; {read} read_liberty -lib {lib}; synth -top {top} -flatten -noabc; dfflibmap -liberty {lib}; abc -liberty {lib}; stat -liberty {lib}; write_json {quoted(n)}'
+        script=f'{read} synth -top {top} -flatten; ltp -noff; design -reset; {read} read_liberty -lib {lib}; synth -top {top} -flatten -noabc; dfflibmap -liberty {lib}; abc -liberty {lib}; stat -liberty {lib}; write_json {quoted(n)}; write_verilog -noattr -noexpr -simple-lhs {quoted(mapped)}'
     else: script=f'{read} synth -top {top} -flatten; stat; ltp -noff; write_json {quoted(n)}'
     rc,text=run([args.yosys,'-Q','-T','-p',script],log,args.timeout)
     out={'status':'timeout' if rc is None else 'error','area':None,'delay':None,'timing_met':None,'area_unit':'liberty_area' if args.liberty else 'generic_cell_count','delay_unit':'generic_logic_levels','error_type':'synthesis_error','error_log':text[-1200:],'report_path':str(log)}
@@ -35,6 +37,15 @@ def evaluate(rtl,top,folder,args,limit=None):
         if not dep or not math.isfinite(area) or area<=0: raise ValueError('missing valid metrics')
         depth=int(dep[-1]); out.update(status='success',area=area,delay=depth,timing_met=None if limit is None else depth<=limit,error_type=None,error_log=None,cell_count=len(cells))
     except (OSError,KeyError,ValueError,TypeError) as e: out.update(error_type='metric_parse_error',error_log=str(e))
+    if out["status"] == "success":
+        if args.liberty:
+            try:
+                clock, reset = timing_ports(Path(rtl).read_text(encoding="utf-8"), {})
+                out.update(measure_sta(mapped, args.liberty, top, clock, reset, folder / "timing.sta.log"))
+            except ValueError as exc:
+                out.update(real_delay_ns=None, real_delay_status="unsupported", real_delay_error=str(exc))
+        else:
+            out.update(real_delay_ns=None, real_delay_status="liberty_unavailable", real_delay_method=METHOD)
     return out
 
 def verify(gold,candidate,top,folder,args,case):
@@ -66,12 +77,25 @@ def experiment(case,args,root,planner=None):
     start=time.monotonic(); top=TOPS[case-1]; gold=(args.demo_root/'case'/f'case{case}'/'rtl.v').resolve(); folder=root/f'case{case}'; folder.mkdir(); initial_sha=sha(gold)
     base=evaluate(gold,top,folder/'baseline',args); dump(folder/'baseline.json',base)
     if base['status']!='success': return dict(case=case,top=top,status='baseline_error',error=base['error_log'])
-    limit=args.max_depth if args.max_depth is not None else base['delay']; base['timing_met']=base['delay']<=limit; dump(folder/'baseline.json',base)
+    limit=args.max_depth
+    if limit is None and getattr(planner, 'logic_depth_limit', True):
+        limit=base['delay']
+    base['timing_met']=None if limit is None else base['delay']<=limit; dump(folder/'baseline.json',base)
     baseline_check=verify(gold,gold,top,folder/'baseline'/'self_check',args,case); dump(folder/'baseline_verify.json',baseline_check)
     if baseline_check['status']!='success': return dict(case=case,top=top,status='baseline_verification_error',error=baseline_check['error_log'])
     cap,width,stall=MODES[args.mode]; cap=args.max_candidates or cap; cap=1 if args.variant=='fixed' else cap
     opt=(planner.Optimizer if planner else Optimizer)(folder/'generated',args.yosys,enable_llm=not args.rules_only); history=[]; nodes=[]; tokens=0; unknown_usage=0; best_gain=0.; no_improve=0; last=None
     base_node={'candidate_path':str(gold),'area':base['area'],'delay':base['delay'],'gain':0.,'timing_met':base['timing_met'],'candidate_id':'baseline'}
+    prepare_start = getattr(args, "prepare_start", None)
+    start_rtl = gold
+    if prepare_start:
+        start_rtl = prepare_start(gold, top, args.yosys, folder)
+        if start_rtl != gold:
+            variant_check = verify(gold,start_rtl,top,folder/"start_check",args,case)
+            dump(folder/"start_verification.json",variant_check)
+            if not (variant_check["status"] == "success" and variant_check["equivalent"] is True):
+                return dict(case=case,top=top,status="start_verification_error",baseline_area=base["area"])
+            base_node["candidate_path"] = str(start_rtl)
     for i in range(cap):
         if tokens>=args.token_budget or time.monotonic()-start>=args.case_seconds: break
         frontier=pareto(nodes+[base_node]); ranked=sorted(frontier,key=lambda r:(r['timing_met'] is True,r['gain']),reverse=True)
@@ -88,33 +112,48 @@ def experiment(case,args,root,planner=None):
         g=opt.optimize(parent['candidate_path'],fb); rec=dict(g,iteration=i+1,parent_path=parent['candidate_path']); u=g.get('usage') or {}; n=token_count(u)
         if n is not None: tokens+=n
         elif g.get('source')=='llm' or g.get('error_type','') in ('api_timeout','api_error','api_http_error','output_format'): unknown_usage+=1
-        rec.update(equivalent=None,area=None,delay=None,gain=None,timing_met=None); old_best=best_gain
+        rec.update(equivalent=None,area=None,delay=None,gain=None,timing_met=None,
+                   real_delay_ns=None, real_delay_status='not_evaluated'); old_best=best_gain
         if g['status']=='success':
             c=Path(g['candidate_path']); d=c.parent; v=verify(gold,c,top,d/'verification',args,case); rec['verify']=v; rec['equivalent']=v['equivalent']
             if v['status']=='success' and v['equivalent'] is True:
                 ev=evaluate(c,top,d/'evaluation',args,limit); rec['evaluate']=ev; rec.update(area=ev['area'],delay=ev['delay'],timing_met=ev['timing_met'],gain=gain(base,ev))
+                rec.update(real_delay_ns=ev.get("real_delay_ns"),
+                           real_delay_status=ev.get("real_delay_status", "not_evaluated"))
                 if rec['gain'] is not None:
                     nodes.append(rec)
                     if rec['timing_met'] and rec['gain']>best_gain: best_gain=rec['gain']
         if planner:
             planner.annotate(rec, history, base_node, fb)
+        if planner and getattr(planner, "score", None) is not None:
+            rec["ppa_proxy"] = planner.score(rec, base)
         history.append(rec); last=rec
         with (folder/'candidates.jsonl').open('a',encoding='utf-8') as f: f.write(json.dumps(rec,ensure_ascii=False,allow_nan=False)+'\n')
         print(f"case{case} iter{i+1}: {rec['status']} {rec.get('strategy_id')} gain={rec['gain']}",flush=True)
         no_improve=0 if best_gain>old_best else no_improve+1
         if g.get('error_type') in ('missing_api_config','no_rule_candidate'): break
         if unknown_usage: break # fail closed on unknown accounting
+        if planner and getattr(planner, "stop_search", None) and planner.stop_search(history, base): break
         if not planner and i>=3 and no_improve>=stall*width: break
     feasible=[r for r in nodes if r['timing_met'] is True and r['gain']>0]; best=max(feasible,key=lambda r:r['gain']) if feasible else base_node
     if planner:
-        best = min([base_node]+[r for r in nodes if r['timing_met'] and r['area'] < base['area']], key=lambda r:(r['area'],r['delay']))
+        if getattr(planner, "rank_key", None):
+            best = max((r for r in nodes if planner.acceptable(r, base)),
+                       key=lambda r: planner.rank_key(r, base), default=base_node)
+        else:
+            best = min([base_node]+[r for r in nodes if r['timing_met'] and r['area'] < base['area']], key=lambda r:(r['area'],r['delay']))
         feasible = best is not base_node
-    shutil.copyfile(best['candidate_path'],folder/'best.v'); assert sha(gold)==initial_sha,'golden changed during run'
-    dump(folder/'pareto.json',pareto(nodes+[base_node])); report={'case':case,'top':top,'status':'positive_gain' if feasible else 'no_positive_gain','golden':str(gold),'golden_sha256':initial_sha,'baseline_area':base['area'],'baseline_delay':base['delay'],'area':best['area'],'delay':best['delay'],'area_gain':1-best['area']/base['area'],'delay_gain':(base['delay']-best['delay'])/max(1,base['delay']),'gain':best['gain'],'timing_met':best['timing_met'],'delay_limit':limit,'delay_constraint':'logic_depth_proxy_only','area_unit':base['area_unit'],'delay_unit':base['delay_unit'],'verification_method':'official_vcd_simulation'+(' + conditional Yosys equiv attempt' if args.formal else ''),'team_signoff':False,'best_candidate':best['candidate_id'],'tokens_reported':tokens,'unknown_usage_calls':unknown_usage,'runtime_seconds':round(time.monotonic()-start,3),'attempts':len(history),'variant':args.variant}; dump(folder/'report.json',report); return report
+    shutil.copyfile(gold if best is base_node else best['candidate_path'],folder/'best.v'); assert sha(gold)==initial_sha,'golden changed during run'
+    dump(folder/'pareto.json',pareto(nodes+[base_node])); report={'case':case,'top':top,'status':'positive_gain' if feasible else 'no_positive_gain','golden':str(gold),'golden_sha256':initial_sha,'baseline_area':base['area'],'baseline_delay':base['delay'],'area':best['area'],'delay':best['delay'],'area_gain':1-best['area']/base['area'],'delay_gain':(base['delay']-best['delay'])/max(1,base['delay']),'gain':best['gain'],'timing_met':best['timing_met'],'delay_limit':limit,'delay_constraint':'logic_depth_proxy_only','area_unit':base['area_unit'],'delay_unit':base['delay_unit'],'verification_method':'official_vcd_simulation'+(' + conditional Yosys equiv attempt' if args.formal else ''),'team_signoff':False,'best_candidate':best['candidate_id'],'tokens_reported':tokens,'unknown_usage_calls':unknown_usage,'runtime_seconds':round(time.monotonic()-start,3),'attempts':len(history),'variant':args.variant}; report.update(start_rtl=str(start_rtl),start_rtl_sha256=sha(start_rtl),
+         baseline_real_delay_ns=base.get("real_delay_ns"),
+         real_delay_ns=base.get("real_delay_ns") if best is base_node else best.get("real_delay_ns"),
+         real_delay_method=base.get("real_delay_method"));
+    if limit is None: report['delay_constraint']='none'
+    dump(folder/'report.json',report); return report
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('--demo-root',required=True,type=Path); p.add_argument('--cases',nargs='+',type=int,choices=range(1,9),default=list(range(1,9))); p.add_argument('--mode',choices=MODES,default='balanced'); p.add_argument('--variant',choices=['full','fixed'],default='full'); p.add_argument('--out',type=Path,default=Path('runs/d_v1')); p.add_argument('--env',default='.env.d'); p.add_argument('--yosys',default=os.getenv('YOSYS_BIN','yosys')); p.add_argument('--liberty',type=Path); p.add_argument('--max-depth',type=int); p.add_argument('--max-candidates',type=int); p.add_argument('--token-budget',type=int,default=150000); p.add_argument('--max-output-tokens',type=int,default=4096); p.add_argument('--case-seconds',type=int,default=1800); p.add_argument('--timeout',type=int,default=300); p.add_argument('--rules-only',action='store_true'); p.add_argument('--formal',action='store_true'); p.add_argument('--allow-unverified-source',action='store_true',help='Allow official ZIP checkout without git metadata; manually verify origin.'); args=p.parse_args(argv)
-    load_env(args.env); args.demo_root=args.demo_root.resolve(); args.liberty=args.liberty.resolve() if args.liberty else None
+    load_env(args.env, prefer_key=True); args.demo_root=args.demo_root.resolve(); args.liberty=args.liberty.resolve() if args.liberty else None
     if args.liberty and not args.liberty.is_file(): p.error('Liberty file does not exist')
     if not shutil.which(args.yosys): p.error('Yosys missing; install/configure --yosys')
     if not (args.demo_root/'equiv_agent.py').is_file(): p.error('Expected opti_demo/equiv_agent.py')

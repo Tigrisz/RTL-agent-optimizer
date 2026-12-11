@@ -48,7 +48,7 @@ def main():
         demo = args.demo_root.resolve()
         revision = checked_source(demo, manifest["source_commit"])
         if args.backend == "custom":
-            load_env(os.getenv("D_ENV_FILE", str(ROOT / ".env.d")))
+            load_env(os.getenv("D_ENV_FILE", str(ROOT / ".env.d")), prefer_key=True)
             load_env(ROOT / ".env")
             if not ((os.getenv("DEEPSEEK_API_KEY") or os.getenv("LLM_API_KEY")) and
                     (os.getenv("DEEPSEEK_MODEL") or os.getenv("LLM_MODEL"))):
@@ -73,13 +73,19 @@ def main():
                          constraints={"delay_limit": args.delay_limit, "delay_unit": "ltp"})
         baseline = state.baseline["evaluate"] or {}
         ran_all = any(r["verify_status"] == "success" and r["eval_status"] == "success"
-                      and r["area"] is not None and r["delay"] is not None for r in state.records)
+                      and r["area"] is not None and r["delay"] is not None
+                      and r["real_delay_ns"] is not None for r in state.records)
+        broken |= baseline.get("real_delay_ns") is None or any(
+            r["eval_status"] == "success" and r["real_delay_ns"] is None for r in state.records)
         if args.backend == "mock":
             broken |= not ran_all or baseline.get("area") is None or baseline.get("delay") is None
         if args.backend == "custom":
             broken |= not any(r["status"] == "success" for r in state.records)
         summary["cases"].append({"case": name, "baseline_area": baseline.get("area"),
                                  "baseline_ltp": baseline.get("delay"), "all_stages": ran_all,
+                                 "baseline_real_delay_ns": baseline.get("real_delay_ns"),
+                                 "best_real_delay_ns": (state.best.get("evaluate") or {}).get("real_delay_ns"),
+                                 "real_delay_status": baseline.get("real_delay_status"),
                                  "decisions": [r["decision"] for r in state.records],
                                  "accepted": sum(r["decision"] == "accepted" for r in state.records),
                                  "run": f"{name}/run.json"})

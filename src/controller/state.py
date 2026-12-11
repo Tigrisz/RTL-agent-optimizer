@@ -89,12 +89,12 @@ class RunState:
             lines.append(f"- 最优：{self.best}")
         lines += [
             "",
-            "| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | 延时 | 决策 | 说明 |",
-            "|---|---|---|---|---|---|---|---|---|---|---|",
+            "| 轮次 | run_id | 策略 | 状态 | mock | 重复 | 验证 | 面积 | LTP | STA 延时 (ns) | 决策 | 说明 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for r in self.records:
             lines.append(
-                "| {it} | {rid} | {st} | {status} | {mock} | {dup} | {ver} | {area} | {delay} | {dec} | {why} |".format(
+                "| {it} | {rid} | {st} | {status} | {mock} | {dup} | {ver} | {area} | {delay} | {delay_ns} | {dec} | {why} |".format(
                     it=r.get("iteration"),
                     rid=r.get("run_id") or "-",
                     st=r.get("strategy") or "-",
@@ -104,6 +104,7 @@ class RunState:
                     ver=r.get("verify_status") or "-",
                     area=r.get("area"),
                     delay=r.get("delay"),
+                    delay_ns=r.get("real_delay_ns"),
                     dec=r.get("decision"),
                     why=(r.get("reason") or "")[:40],
                 )

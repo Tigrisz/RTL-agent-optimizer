@@ -88,8 +88,15 @@ class Controller:
         constraints = dict(constraints or {"delay_limit": None,
                                            "delay_unit": None})
         constraints.setdefault("top", self.top)
+        for control in ("clock", "reset"):
+            if self.verify_config.get(control):
+                constraints.setdefault(control, self.verify_config[control])
         has_timing_limit = constraints.get("delay_limit") is not None
         delay_unit = constraints.get("delay_unit")
+        score_mode = os.getenv("D_ENGINE", "v2").lower() in {"v33", "v34", "v35"}
+        if score_mode:
+            from src.optimization.v33_engine import ppa_proxy
+        best_ppa_proxy = 0.0
         started = time.time()
 
         os.makedirs(self.workdir, exist_ok=True)
@@ -136,6 +143,7 @@ class Controller:
         if baseline_eval:
             self.log(f"       面积={baseline_eval.get('area')} "
                      f"延时={baseline_eval.get('delay')} "
+                     f"实际延时(ns)={baseline_eval.get('real_delay_ns')} "
                      f"timing_met={baseline_eval.get('timing_met')}")
 
         feedback: Optional[Dict] = None
@@ -174,6 +182,8 @@ class Controller:
                 "run_id": res.get("run_id"),
                 "candidate_path": res.get("candidate_path"),
                 "strategy": res.get("strategy"),
+                "strategy_id": res.get("strategy_id"),
+                "generation_source": res.get("source"),
                 "status": res.get("status"),
                 "is_mock": bool(res.get("is_mock")),
                 "is_duplicate": bool(res.get("is_duplicate")),
@@ -191,6 +201,9 @@ class Controller:
                 "area": None,
                 "delay": None,
                 "delay_unit": delay_unit,
+                "real_delay_ns": None,
+                "real_delay_status": "not_evaluated",
+                "real_delay_report_path": None,
                 "timing_met": None,
                 "decision": "",
                 "reason": "",
@@ -262,11 +275,26 @@ class Controller:
                 rec["area"] = ev.get("area")
                 rec["delay"] = ev.get("delay")
                 rec["timing_met"] = ev.get("timing_met")
+                rec["real_delay_ns"] = ev.get("real_delay_ns")
+                rec["real_delay_status"] = ev.get("real_delay_status", "not_evaluated")
+                rec["real_delay_report_path"] = ev.get("real_delay_report_path")
                 rec["eval_error_log"] = (ev.get("error_log") or "")[:400] or None
 
             # ---- 决策 ----
-            decision, reason = self._decide(ver, ev, best_area, verified_ok,
+            decision, reason = self._decide(ver, ev, None if score_mode else best_area, verified_ok,
                                             has_timing_limit)
+            if score_mode and decision == "accepted":
+                base = baseline_eval or {}
+                score = ppa_proxy(ev.get("area"), ev.get("real_delay_ns"),
+                                  base.get("area"), base.get("real_delay_ns"))
+                rec["ppa_proxy"] = score
+                if score is None:
+                    decision, reason = "eval_error", "缺少基线或候选的 OpenSTA 延时"
+                elif score <= best_ppa_proxy + 1e-7:
+                    decision, reason = "rejected_metric", f"综合收益 {score:.3f} 未优于 {best_ppa_proxy:.3f}"
+                else:
+                    best_ppa_proxy = score
+                    reason = f"面积和 OpenSTA 延时综合收益 {score:.3f}"
             rec["decision"], rec["reason"] = decision, reason
 
             repair = False

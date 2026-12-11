@@ -43,7 +43,7 @@ class Optimizer:
     plan = None
     transforms = None
     def optimize(self,current_rtl,feedback=None):
-        fb=feedback or {}; start=time.monotonic(); usage={}; rid=None
+        fb=feedback or {}; start=time.monotonic(); usage={}; rid=None; provider_model=None
         try:
             path=Path(current_rtl).resolve(); src=path.read_text(encoding='utf-8'); top=fb.get('top'); p=self.profile(path,top); top=p['top']; scope=str(fb.get('run_id') or fb.get('golden_rtl') or path); parent=digest(src)
             if p['netlist_status']=='error': return result('error',error_type='parent_analysis_error',error_log=p.get('error'))
@@ -66,8 +66,10 @@ class Optimizer:
                     rid = rule[0]
                 obj,usage=self.client(prompt,max_tokens=int(fb.get('max_output_tokens',4096)),temperature=float(fb.get('temperature',.5)))
                 candidate=obj['rtl'].strip(); strategy=str(obj.get('strategy') or rule[1])[:300]; source='llm'
+                provider_model = obj.get('provider_model')
             h=digest(candidate)
             meta=dict(strategy=strategy,strategy_id=rid,source=source,parent_hash=parent,candidate_hash=h,usage=usage,generation_time=round(time.monotonic()-start,3),verification_status='not_run')
+            if provider_model: meta['provider_model'] = provider_model
             if (scope,h) in self.seen: return result('failed',error_type='duplicate',error_log='Repeated RTL',**meta)
             self.seen.add((scope,h))
             # Reject non-synthesizable / external dependencies; Yosys and B are final gates.
@@ -85,7 +87,7 @@ _default=None
 def optimize(current_rtl,feedback=None):
     global _default
     if _default is None:
-        load_env(os.getenv('D_ENV_FILE','.env.d'))
+        load_env(os.getenv('D_ENV_FILE','.env.d'), prefer_key=True)
         _default=Optimizer(os.getenv('D_OUTDIR','runs/d_candidates'),os.getenv('YOSYS_BIN','yosys'))
     return _default.optimize(current_rtl,feedback)
 def optimize_batch(current_rtl,feedback=None,max_candidates=3): return [optimize(current_rtl,feedback) for _ in range(max_candidates)]

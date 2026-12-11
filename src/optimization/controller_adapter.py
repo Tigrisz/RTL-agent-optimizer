@@ -1,4 +1,4 @@
-"""Translate the team controller contract to the D optimizer (D_ENGINE=v3, v31 or v32 selects a newer engine)."""
+"""Translate the team controller contract to the selected D optimizer."""
 
 import json
 import os
@@ -14,6 +14,18 @@ from .v2_engine import Optimizer, result
 
 @lru_cache(maxsize=32)
 def _session(directory, yosys, enable_model, engine):
+    if engine == "v4":
+        from .v4_engine import Optimizer as V4
+        return V4(directory, yosys=yosys, enable_llm=enable_model)
+    if engine == "v33":
+        from .v33_engine import Optimizer as V33
+        return V33(directory, yosys=yosys, enable_llm=enable_model)
+    if engine == "v34":
+        from .v34_engine import Optimizer as V34
+        return V34(directory, yosys=yosys, enable_llm=enable_model)
+    if engine == "v35":
+        from .v35_engine import Optimizer as V35
+        return V35(directory, yosys=yosys, enable_llm=enable_model)
     if engine == "v32":
         from .v32_engine import Optimizer as V32
         return V32(directory, yosys=yosys, enable_llm=enable_model)
@@ -38,11 +50,13 @@ def optimize(current_rtl, feedback=None, *, context=None, history_path=None,
         backend = "custom"
     if backend not in {"mock", "rules", "custom"}:
         return result("error", error_type="config_error", error_log=f"Unsupported backend: {backend}")
+    engine = os.getenv("D_ENGINE", "v2").lower()
+    if engine == "v35" and backend != "custom":
+        return result("error", error_type="config_error", error_log="V3.5 requires the custom model backend.")
     if backend == "custom":
-        load_env(env_file or os.getenv("D_ENV_FILE", ".env.d"))
+        load_env(env_file or os.getenv("D_ENV_FILE", ".env.d"), prefer_key=True)
         load_env(".env")
     yosys = os.getenv("YOSYS_BIN", "yosys")
-    engine = os.getenv("D_ENGINE", "v2").lower()
     optimizer = _session(str(directory), yosys, backend == "custom", engine)
     source = Path(current_rtl).resolve()
     top = context.get("top") or feedback.get("top")
@@ -67,9 +81,15 @@ def optimize(current_rtl, feedback=None, *, context=None, history_path=None,
         constraints = context.get("constraints") or {}
         baseline = feedback.get("baseline") or {}
         route = "repair" if feedback.get("repair") and feedback.get("reference_rtl") else "explore"
+        golden = baseline.get("rtl") or feedback.get("golden_rtl")
+        if engine in {"v34", "v35"} and route == "explore" and golden:
+            # A hands back the current winner. Keep enumerating independent
+            # rewrites of the original circuit before refining that winner.
+            source = Path(golden).resolve()
         generated = optimizer.optimize(source, {
             "route": route,
             **feedback, "top": top,
+            "golden_rtl": golden,
             "run_id": context.get("design_id") or feedback.get("run_id") or str(directory),
             "last": {"verify": feedback.get("verify"), "evaluate": feedback.get("evaluate")},
             "delay_limit": constraints.get("delay_limit"), "delay_unit": constraints.get("delay_unit"),
