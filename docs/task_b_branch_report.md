@@ -2,63 +2,41 @@
 
 分支名称：`task-b-verification`
 
-本分支包含任务 B（验证模块）的完整实现、真实 WSL2 工具链（Yosys 0.71+101 + Icarus Verilog 12.0）端到端测试，以及与 A/C/D 联调对齐约定。
+本分支维护任务 B（等价性验证模块 `src/verification/`）的独立完整实现、详细模块说明书（`docs/verification.md`）、与 A/C/D 的接口对齐文档，以及 34 项单元与真实 WSL2 工具链（Yosys 0.71+101 + Icarus Verilog 12.0）端到端测试。
 
-## 已实现与已修复功能
+> **全链路集成说明**：本分支的所有验证引擎实现已完整合入并经受全组集成测试验证（详见全链路分支 `integration/full-pipeline` 及 Round 13 完整实测归档）。本次更新已将全链路联调期间沉淀的 3 项任务 B 核心增强同步回本分支，并完善了独立说明书 `docs/verification.md`。
 
-- 提供 `src.verification.verify()`（Python 函数入口，第 3 参数 `config` 同时兼容 `VerificationConfig` 与普通 `dict`）、`python -m src.verification`（CLI 入口）和 `VerificationConfig`（验证配置对象）。
-- **组合形式验证（两阶段）**：第一阶段采用 `equiv_make` + `equiv_struct -icells` + `equiv_simple -undef` + `equiv_status -assert`（亚秒级通过 `case4` `div_16bit` 等大型组合电路）；若仍有未证明单元则自动进入第二阶段 `miter -equiv` + `sat -verify`（双引号路径 + `-l` 落盘日志 + `-s` 脚本执行），支持跨架构重写证明并输出精确 SAT 反例信号表。
-- **时序形式验证（三阶段递进）**：Stage 1 执行 `async2sync` + `equiv_struct -icells` + `equiv_simple/equiv_induct`；若因内部寄存器变化或不可达状态返回 `unproven`，Stage 2 自动运行复位保护 `miter` + `yosys-abc pdr`（IC3 可达性证明，亚秒级解决 `case6`/`case8` 重写与深层 bug，并用定向 `sat -seq` 提取信号反例）；Stage 3 对宽流水线（`case7` 类）回退至 `sat -tempinduct`，严格区分 Base Case 真反例与 Induction Step 伪反例。
-- **日志分类 Bug 修复**：修复旧版对 Yosys 0.52 日志中 `"Found 0 unproven $equiv cells"` / `"0 are unproven"` 误判为 `error / unproven` 的问题，并细分 `not_equivalent`、`syntax_error`、`interface_mismatch`、`missing_top`、`unproven`、`unsupported`、`tool_error`、`timeout`。
-- **仿真回归增强**：支持替换 `__VCD__`、`` `VCD_PATH ``、以及 `opti_demo` 激励中的 `__SEED__`；修复 VCD 别名信号覆盖、按 IEEE 1364 规范扩展位宽、折叠同时间戳零延时 delta 周期毛刺，并在波形不一致时精确报告首个分歧时刻与信号值。
-- **面向 D 的精简反馈与公共字段对齐**：提炼简洁 `error_log`（时序反例自动定位首个 `trigger=1` 失败周期）控制 Token 消耗；补充 `is_mock`、`elapsed_seconds` 与 `run_metadata.json` 中的 `tool_versions` 自动记录；`both` 模式在形式验证 `unproven` 时自动用仿真兜底捕获多周期 bug；输入校验提前失败也统一落盘 `run_metadata.json`。
-- 不修改 golden RTL，每次运行使用独立目录保存脚本、完整日志、元数据和 JSON 结果；测试临时目录改为系统临时目录，不再在仓库根目录遗留 `.test-tmp/`。
+## 已实现与同步增强功能
 
-## 本地运行命令（WSL2 / Linux）
+- **统一调用入口**：提供 `src.verification.verify()`（第 3 参数 `config` 同时兼容 `VerificationConfig` 与普通 `dict`）、`python3 -m src.verification`（CLI 入口）和 `VerificationConfig`。
+- **组合形式验证（两阶段）**：Stage 1 执行 `proc; flatten; memory; opt_clean` + `equiv_make` + `equiv_struct -icells` + `equiv_simple -undef` + `equiv_status -assert`（亚秒级证毕 `case4` `div_16bit`）；若仍有未证明单元，Stage 2 自动转入 `miter -equiv` + `sat -verify` 处理跨架构重写并输出精确 SAT 反例。
+- **时序形式验证（三阶段递进）**：
+  - Stage 1：`proc; flatten; memory; async2sync; opt_clean` + `equiv_struct -icells` + `equiv_simple/equiv_induct`（新增 `memory;` 下沉同步小存储阵列，全面兼容 `case6` `LIFObuffer` 类设计）；
+  - Stage 2：复位保护 `miter` + `yosys-abc pdr`（IC3 可达性不变量证明，亚秒级解决 `case6`/`case8` 寄存器改写与深层 Bug，并定向 `sat -seq` 抽取可读信号表）；
+  - Stage 3：宽流水线回退至 `sat -tempinduct`（步长升级至 `max(10, induction_steps + 4)`），在纯形式模式下可完整证明 `case7` 64-bit 流水线 `-90 FF` 预计算部分和重写，并严格区分 Base Case 真反例与 Induction Step 伪反例。
+- **宽位宽（>32-bit）反例精准解析与 XOR 掩码**：新增 `_format_cex_value()` 与 `_wide_diff_entries()`，对 Yosys 打印 `--` 的 >32 位信号（如 65-bit `result`）自动从二进制列转为紧凑 `65'h...` 并计算前置差异掩码 `diff_<sig>=<W>'h<xor>`，同时自动锁定首个出错时钟拍，直接服务 D 模块位级定点修复。
+- **日志分类严格三态隔离**：修复旧版 Yosys 0.52 `"0 are unproven"` 误判，细分 `not_equivalent`、`syntax_error`、`interface_mismatch`、`missing_top`、`unproven`、`unsupported`、`tool_error`、`timeout`，所有未证毕或工具异常保持 `equivalent=None`。
+- **仿真回归与 `both` 协同**：支持 `__VCD__` / `` `VCD_PATH `` / `__SEED__` 替换、IEEE 1364 位宽扩展、别名保留、零延时 delta 毛刺折叠；`both` 模式在形式返回 `unproven` 时自动以仿真兜底捕获多周期 Bug。
 
-在仓库根目录执行：
+## 本地运行与测试命令（WSL2 / Linux）
 
 ```bash
+set -a && source tools.env && set +a
 python3 -m compileall -q src/verification tests/verification
 python3 -m unittest discover -s tests/verification -p "test_*.py" -v
 ```
 
-当前测试覆盖 33 项用例（含单元测试与真实 Yosys 0.71+101 / 0.52 + Icarus Verilog 12.0 端到端测试），覆盖：
+当前共 **34 项测试用例全部通过**（`tests/verification/`）：
 
-- **课程全部 8 个公开用例**（`case1` `barrel_shifter`、`case2` `fp_rounding`、`case3` `fixed_point_subtractor`、`case4` `div_16bit`、`case5` `verified_accu`、`case6` `LIFObuffer`、`case7` `verified_adder_64bit`、`case8` `verified_radix2_div`）及配套 `case1_tb.v`–`case8_tb.v` 的 `both` 模式端到端验证；
-- 组合跨架构重写等价（如 `barrel_shifter` 行为级重写、`addsubz` 纹波进位改写）与 SAT 反例提取；
-- 端口不匹配（`interface_mismatch`）、语法错误（`syntax_error`）、缺失顶层（`missing_top`）、超时（`timeout`）；
-- 时序异步复位等价（`bounded-formal`）与时序 bug 反例检测；
-- `simulation` 波形分歧时间戳报告与 CLI 入口调用。
+- `test_api.py`（6 项）：入参校验、`dict` 清单配置透传、缺失文件/时钟/观察信号错误处理、`is_mock` 传播；
+- `test_process.py`（2 项）：子进程输出落盘与超时分类（不误判为 `not_equivalent`）；
+- `test_result.py`（2 项）：结果 JSON 序列化与错误态 `equivalent=None` 不变量；
+- `test_regression.py`（4 项）：VCD 零延时毛刺过滤、未知态前缀保留、别名信号、testbench 占位符替换；
+- `test_yosys_engine.py`（11 项）：组合/时序脚本构造、`memory` + `async2sync` 预处理、复位极性包裹器、PDR/`tempinduct` 分类、时序首拍反例定位与 >32-bit 宽位宽二进制/XOR 差异解析；
+- `test_real_tools.py`（9 项）：真实 Yosys 0.71+101 + Icarus Verilog 12.0 端到端验证，涵盖课程全部 8 个公开用例 `both` 模式验证、`case1` 改写 Bug 检测、`case6`/`case7`（含 `-90 FF` 流水线重写）/`case8` 纯形式结构重写证明与多周期深层 Bug 捕获、端口失配与语法错误检测。
 
-## 调用样例
+## 配套文档索引
 
-```python
-from src.verification import VerificationConfig, verify
-
-result = verify(
-    golden_rtl="benchmarks/public/case3/golden.v",
-    candidate_rtl="runs/case3/iter_001/candidate.v",
-    config=VerificationConfig(
-        top="top",
-        mode="formal",
-        timeout_seconds=120,
-        run_dir="runs/case3/iter_001/verify",
-    ),
-)
-print(result)
-```
-
-或命令行直接运行：
-
-```bash
-python3 -m src.verification golden.v candidate.v --top TopModule --mode both \
-  --testbench stim_addsubz.v --observe out --observe result_is_zero \
-  --run-dir runs/verify_demo
-```
-
-## 尚未完成（待团队配合）
-
-1. 课程 8 个公开 benchmark RTL 源码及配套约束尚未导入 `benchmarks/public/`，导入后需补充全部 8 个用例（特别是 4 个时序用例）的回归配置与基线验证记录。
-2. 尚未与 A 主控、C 评估完成真实全链路合入联调（本分支已具备提交 PR 合入 `main` 的条件）。
-3. 复杂组合电路（如 `div_16bit`）与长周期时序电路（如 `verified_radix2_div`、`LIFObuffer`）的验证超时预算与 `formal/simulation` 组合策略需拿到真实源码后实测调优。
+- 模块详细说明书：[docs/verification.md](verification.md)（按环境准备 → 签名参数 → 返回契约 → 执行流程 → 示例 → 注意事项完整编写）
+- 组内接口对齐文档：[docs/task_b_alignment.md](task_b_alignment.md)
+- 公开 8 用例验证配置清单：[configs/public_cases_manifest.json](../configs/public_cases_manifest.json)

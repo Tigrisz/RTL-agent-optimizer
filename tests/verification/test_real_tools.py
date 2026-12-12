@@ -310,6 +310,80 @@ class RealOptiDemoCasesTests(unittest.TestCase):
             self.assertFalse(res_c7_bug["equivalent"])
             self.assertEqual(res_c7_bug["error_type"], "not_equivalent")
 
+            # 2b. case7: cycle-equivalent partial-sum register reduction (-90 FFs) proves in pure formal mode
+            c7_opt = tmp / "case7_opt.v"
+            c7_opt.write_text(
+                """module verified_adder_64bit
+#(
+    parameter DATA_WIDTH = 64,
+    parameter STG_WIDTH = 16
+)
+(
+    input clk,
+    input rst_n,
+    input i_en,
+    input [DATA_WIDTH-1:0] adda,
+    input [DATA_WIDTH-1:0] addb,
+    output [DATA_WIDTH:0] result,
+    output reg o_en
+);
+reg stage1, stage2, stage3;
+reg [STG_WIDTH:0] p2_ff1;
+reg [STG_WIDTH:0] p3_ff1, p3_ff2;
+reg [STG_WIDTH:0] p4_ff1, p4_ff2, p4_ff3;
+reg c1, c2, c3, c4;
+reg [STG_WIDTH-1:0] s1, s2, s3, s4;
+reg [STG_WIDTH-1:0] s1_ff1, s1_ff2, s1_ff3;
+reg [STG_WIDTH-1:0] s2_ff1, s2_ff2;
+reg [STG_WIDTH-1:0] s3_ff1;
+
+always @(posedge clk, negedge rst_n) begin
+    if (!rst_n) begin
+        stage1 <= 1'b0; stage2 <= 1'b0; stage3 <= 1'b0; o_en <= 1'b0;
+        p2_ff1 <= 'd0; p3_ff1 <= 'd0; p3_ff2 <= 'd0;
+        p4_ff1 <= 'd0; p4_ff2 <= 'd0; p4_ff3 <= 'd0;
+        s1_ff1 <= 'd0; s1_ff2 <= 'd0; s1_ff3 <= 'd0;
+        s2_ff1 <= 'd0; s2_ff2 <= 'd0; s3_ff1 <= 'd0;
+        c1 <= 1'b0; s1 <= 'd0; c2 <= 1'b0; s2 <= 'd0;
+        c3 <= 1'b0; s3 <= 'd0; c4 <= 1'b0; s4 <= 'd0;
+    end else begin
+        stage1 <= i_en; stage2 <= stage1; stage3 <= stage2; o_en <= stage3;
+        p2_ff1 <= adda[STG_WIDTH*2-1:STG_WIDTH] + addb[STG_WIDTH*2-1:STG_WIDTH];
+        p3_ff1 <= adda[STG_WIDTH*3-1:STG_WIDTH*2] + addb[STG_WIDTH*3-1:STG_WIDTH*2];
+        p3_ff2 <= p3_ff1;
+        p4_ff1 <= adda[STG_WIDTH*4-1:STG_WIDTH*3] + addb[STG_WIDTH*4-1:STG_WIDTH*3];
+        p4_ff2 <= p4_ff1;
+        p4_ff3 <= p4_ff2;
+        s1_ff1 <= s1; s1_ff2 <= s1_ff1; s1_ff3 <= s1_ff2;
+        s2_ff1 <= s2; s2_ff2 <= s2_ff1; s3_ff1 <= s3;
+        if (i_en)    {c1, s1} <= adda[STG_WIDTH-1:0] + addb[STG_WIDTH-1:0];
+        if (stage1)  {c2, s2} <= p2_ff1 + c1;
+        if (stage2)  {c3, s3} <= p3_ff2 + c2;
+        if (stage3)  {c4, s4} <= p4_ff3 + c3;
+    end
+end
+assign result = {c4, s4, s3_ff1, s2_ff2, s1_ff3};
+endmodule
+""",
+                encoding="utf-8",
+            )
+            res_c7_opt = verify(
+                c7,
+                c7_opt,
+                VerificationConfig(
+                    top="verified_adder_64bit",
+                    mode="formal",
+                    sequential=True,
+                    clock="clk",
+                    reset="rst_n",
+                    reset_active_low=True,
+                    induction_steps=4,
+                    run_dir=tmp / "c7_opt",
+                ),
+            )
+            self.assertEqual(res_c7_opt["status"], "success", res_c7_opt)
+            self.assertTrue(res_c7_opt["equivalent"])
+
             # 3. case8: register-compression rewrite proved & 8-cycle bug caught in PURE formal mode (no TB!)
             c8 = OPTI_DEMO_ROOT / "case" / "case8" / "rtl.v"
             c8_opt = tmp / "case8_opt.v"

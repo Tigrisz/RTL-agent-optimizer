@@ -61,7 +61,7 @@ def _stash_design_lines(
     defines: Iterable[str],
     sequential: bool,
 ) -> List[str]:
-    prep_steps = "proc; flatten; async2sync; opt_clean" if sequential else "proc; flatten; opt_clean"
+    prep_steps = "proc; flatten; memory; async2sync; opt_clean" if sequential else "proc; flatten; memory; opt_clean"
     return [
         _read_command(sources, include_dirs, defines),
         "hierarchy -check -top %s" % top,
@@ -555,6 +555,38 @@ def classify_yosys_result(
     return ("error", None, "tool_error")
 
 
+def _format_cex_value(dec_val: str, hex_val: str, bin_val: str) -> str:
+    """Format a SAT counterexample value, falling back to binary->hex for >32-bit signals."""
+    if dec_val != "--" and hex_val != "--":
+        return "%s(0x%s)" % (dec_val, hex_val)
+    b = (bin_val or "").strip()
+    if b and set(b) <= {"0", "1"}:
+        return "%d'h%x" % (len(b), int(b, 2))
+    if b:
+        shown = b if len(b) <= 64 else b[:30] + "..." + b[-30:]
+        return "%d'b%s" % (len(b), shown)
+    return "%s(0x%s)" % (dec_val, hex_val)
+
+
+def _wide_diff_entries(rows: Sequence[Tuple[str, str, str, str]]) -> List[str]:
+    """Compute compact XOR diff masks for diverging wide signals where Dec/Hex is '--'."""
+    gold_map = {name[5:]: (dec, bin_v) for name, dec, _hx, bin_v in rows if name.startswith("gold_")}
+    gate_map = {name[5:]: (dec, bin_v) for name, dec, _hx, bin_v in rows if name.startswith("gate_")}
+    diffs: List[str] = []
+    for base, (g_dec, g_bin) in gold_map.items():
+        if base not in gate_map:
+            continue
+        c_dec, c_bin = gate_map[base]
+        if g_dec != "--" and c_dec != "--":
+            continue
+        gb = (g_bin or "").strip()
+        cb = (c_bin or "").strip()
+        if gb and len(gb) == len(cb) and set(gb) <= {"0", "1"} and set(cb) <= {"0", "1"} and gb != cb:
+            xor_val = int(gb, 2) ^ int(cb, 2)
+            diffs.append("diff_%s=%d'h%x" % (base, len(gb), xor_val))
+    return diffs
+
+
 def summarize_yosys_error(output: str, error_type: Optional[str], max_chars: int = 800) -> str:
     """Extract a concise, high-signal summary from a Yosys log for A/D feedback."""
     lines = [line.rstrip() for line in (output or "").splitlines() if line.strip()]
@@ -562,12 +594,12 @@ def summarize_yosys_error(output: str, error_type: Optional[str], max_chars: int
         return "verification failed without a diagnostic"
 
     if error_type == "not_equivalent":
-        seq_steps: List[Tuple[Optional[str], str, str, str]] = []
+        seq_steps: List[Tuple[Optional[str], str, str, str, str]] = []
         for line in lines:
             match = _COUNTEREXAMPLE_ROW_RE.match(line)
             if match:
-                step, sig_name, dec_val, hex_val, _bin_val = match.groups()
-                seq_steps.append((step, sig_name, dec_val, hex_val))
+                step, sig_name, dec_val, hex_val, bin_val = match.groups()
+                seq_steps.append((step, sig_name, dec_val, hex_val, bin_val))
         if seq_steps:
             # For sequential SAT tables, pick the earliest step where trigger=1
             # (or where a gold_* / gate_* output diverges) instead of the final step.
@@ -575,36 +607,37 @@ def summarize_yosys_error(output: str, error_type: Optional[str], max_chars: int
             if has_steps:
                 grouped: dict = {}
                 step_order: List[str] = []
-                for step, sig_name, dec_val, hex_val in seq_steps:
+                for step, sig_name, dec_val, hex_val, bin_val in seq_steps:
                     key = step if step is not None else "0"
                     if key not in grouped:
                         grouped[key] = []
                         step_order.append(key)
-                    grouped[key].append((sig_name, dec_val, hex_val))
+                    grouped[key].append((sig_name, dec_val, hex_val, bin_val))
 
                 target_step = step_order[-1]
                 for key in step_order:
                     rows = grouped[key]
-                    trig = [dec for name, dec, _ in rows if name == "trigger"]
+                    trig = [dec for name, dec, _hx, _b in rows if name == "trigger"]
                     if any(v not in ("0", "--") for v in trig):
                         target_step = key
                         break
-                    gold_vals = {name[5:]: dec for name, dec, _ in rows if name.startswith("gold_")}
-                    gate_vals = {name[5:]: dec for name, dec, _ in rows if name.startswith("gate_")}
+                    gold_vals = {name[5:]: (bin_v or dec) for name, dec, _hx, bin_v in rows if name.startswith("gold_")}
+                    gate_vals = {name[5:]: (bin_v or dec) for name, dec, _hx, bin_v in rows if name.startswith("gate_")}
                     if any(gold_vals.get(k) != gate_vals.get(k) for k in gold_vals if k in gate_vals):
                         target_step = key
                         break
-                chosen = [
-                    "%s=%s(0x%s)" % (name, dec, hx)
-                    for name, dec, hx in grouped[target_step]
+                chosen = _wide_diff_entries(grouped[target_step]) + [
+                    "%s=%s" % (name, _format_cex_value(dec, hx, bin_v))
+                    for name, dec, hx, bin_v in grouped[target_step]
                     if name != "trigger"
                 ]
                 summary = "counterexample found (step %s): %s" % (target_step, ", ".join(chosen[:16]))
                 return summary[:max_chars]
 
-            cex_entries = [
-                "%s=%s(0x%s)" % (sig_name, dec_val, hex_val)
-                for _step, sig_name, dec_val, hex_val in seq_steps
+            flat_rows = [(sig_name, dec_val, hex_val, bin_val) for _step, sig_name, dec_val, hex_val, bin_val in seq_steps]
+            cex_entries = _wide_diff_entries(flat_rows) + [
+                "%s=%s" % (sig_name, _format_cex_value(dec_val, hex_val, bin_val))
+                for sig_name, dec_val, hex_val, bin_val in flat_rows
                 if sig_name != "trigger"
             ]
             if cex_entries:
@@ -835,7 +868,7 @@ def run_yosys_formal(
         # --- Stage 3: Miter + sat -tempinduct ---
         remaining = config.timeout_seconds - (time.monotonic() - started)
         if remaining > 1.5:
-            ti_steps = max(8, int(config.induction_steps) + 2)
+            ti_steps = max(10, int(config.induction_steps) + 4)
             ti_script = build_sequential_tempinduct_script(
                 str(golden),
                 str(candidate),
